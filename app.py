@@ -19,6 +19,10 @@ from corner_warp import (
     trich_xuat_bien_dong,
     ve_khung_4_goc,
 )
+from enhance import (
+    CauHinhCaiThien,
+    cai_thien_chat_luong_tai_lieu,
+)
 
 st.set_page_config(
     page_title="Smart Document Scanner",
@@ -550,6 +554,26 @@ def _cap_nhat_o_nhap_toa_do(file_hash: str, bon_goc: list[list[float]]) -> None:
         st.session_state[f"num_x_{file_hash}_{idx}"] = float(xv)
         st.session_state[f"num_y_{file_hash}_{idx}"] = float(yv)
 
+@st.cache_data(show_spinner=False)
+def _chay_cai_thien_anh(
+    anh_bgr: np.ndarray,
+    che_do: str,
+    do_sang: float,
+    do_net: float,
+    muc_nguong: int,
+    phuong_phap_bin: str,
+    dung_closing_nen: bool,
+) -> np.ndarray:
+    cau_hinh = CauHinhCaiThien(
+        che_do=che_do,  # type: ignore[arg-type]
+        do_sang=do_sang,
+        do_net=do_net,
+        muc_nguong=muc_nguong,
+        phuong_phap_bin=phuong_phap_bin,  # type: ignore[arg-type]
+        dung_closing_nen=dung_closing_nen,
+    )
+    return cai_thien_chat_luong_tai_lieu(anh_bgr, cau_hinh)
+
 
 def main() -> None:
     st.title("📄 SMART DOCUMENT SCANNER")
@@ -760,29 +784,70 @@ def main() -> None:
             scanned_bgr = None
 
         if scanned_bgr is not None:
-            scanned_rgb = _chuyen_sang_rgb(scanned_bgr)
-            scanned_gray = cv2.cvtColor(scanned_bgr, cv2.COLOR_BGR2GRAY)
+            # --- Bộ điều khiển cải thiện chất lượng (Module TV2) ---
+            che_do_label = st.radio(
+                "Chế độ hiển thị tài liệu",
+                options=["Màu (khử bóng)", "Xám (CLAHE)", "Đen trắng (Nhị phân)"],
+                horizontal=True,
+            )
+            che_do_map = {
+                "Màu (khử bóng)": "mau",
+                "Xám (CLAHE)": "xam",
+                "Đen trắng (Nhị phân)": "den_trang",
+            }
+            che_do_chon = che_do_map[che_do_label]
 
-            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-            enhanced_image = clahe.apply(scanned_gray)
-            adaptive = cv2.adaptiveThreshold(
-                enhanced_image,
-                255,
-                cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-                cv2.THRESH_BINARY,
-                31,
-                10,
+            c_param1, c_param2, c_param3 = st.columns(3)
+            do_sang = c_param1.slider("Độ sáng", -100, 100, 0, step=5)
+            do_net = c_param2.slider("Độ nét", 0.0, 3.0, 1.0, step=0.2)
+
+            if che_do_chon == "den_trang":
+                muc_nguong = c_param3.slider("Mức ngưỡng", 2, 30, 10, step=1)
+                phuong_phap_bin_label = st.radio(
+                    "Thuật toán nhị phân hóa",
+                    options=["Adaptive Threshold", "Otsu"],
+                    horizontal=True,
+                )
+                phuong_phap_bin = "adaptive" if phuong_phap_bin_label.startswith("Adaptive") else "otsu"
+            else:
+                muc_nguong = 10
+                phuong_phap_bin = "adaptive"
+                c_param3.caption("Mức ngưỡng chỉ áp dụng ở chế độ Đen trắng.")
+
+            dung_closing_nen = st.checkbox(
+                "Dùng Morphological Closing ước lượng nền (khử bóng đậm tốt hơn)",
+                value=False,
             )
 
-            tab_color, tab_clahe, tab_bin, tab_overlay = st.tabs(
-                ["Ảnh màu đã nắn", "Grayscale + CLAHE", "Nhị phân hóa", "Khung 4 góc"]
+            # Gọi hàm xử lý chính thức từ enhance.py
+            ket_qua_anh = _chay_cai_thien_anh(
+                scanned_bgr,
+                che_do=che_do_chon,
+                do_sang=float(do_sang),
+                do_net=float(do_net),
+                muc_nguong=int(muc_nguong),
+                phuong_phap_bin=phuong_phap_bin,
+                dung_closing_nen=dung_closing_nen,
             )
-            with tab_color:
-                st.image(scanned_rgb, caption="Tài liệu sau Perspective Transform", width="stretch")
-            with tab_clahe:
-                st.image(enhanced_image, caption="Ảnh Grayscale + CLAHE", width="stretch")
-            with tab_bin:
-                st.image(adaptive, caption="Adaptive Threshold", width="stretch")
+
+            # Chuẩn hóa sang RGB để hiển thị trên Streamlit
+            anh_hien_thi = (
+                _chuyen_sang_rgb(ket_qua_anh)
+                if ket_qua_anh.ndim == 3
+                else ket_qua_anh
+            )
+
+            tab_ket_qua, tab_truoc_sau, tab_overlay = st.tabs(
+                ["Kết quả sau cải thiện", "So sánh Trước / Sau tăng cường", "Khung 4 góc"]
+            )
+            with tab_ket_qua:
+                st.image(anh_hien_thi, caption=f"Chế độ: {che_do_label}", width="stretch")
+
+            with tab_truoc_sau:
+                col_b, col_a = st.columns(2)
+                col_b.image(_chuyen_sang_rgb(scanned_bgr), caption="Ngay sau nắn phẳng", width="stretch")
+                col_a.image(anh_hien_thi, caption="Sau khi cải thiện chất lượng", width="stretch")
+
             with tab_overlay:
                 khung_ve = ve_khung_4_goc(anh_bgr, goc_da_chuan_hoa, le_hien_thi=20)
                 st.image(
@@ -795,19 +860,20 @@ def main() -> None:
 
             dl1, dl2 = st.columns(2)
             dl1.download_button(
-                "📥 Tải ảnh màu (.jpg)",
-                data=ma_hoa_anh(scanned_bgr, ".jpg", chat_luong_jpeg=95),
-                file_name="scanned_document.jpg",
+                "📥 Tải kết quả (.jpg)",
+                data=ma_hoa_anh(ket_qua_anh, ".jpg", chat_luong_jpeg=95),
+                file_name=f"scanned_{che_do_chon}.jpg",
                 mime="image/jpeg",
                 width="stretch",
             )
             dl2.download_button(
-                "📥 Tải bản nhị phân (.png)",
-                data=ma_hoa_anh(adaptive, ".png"),
-                file_name="scanned_document_bw.png",
+                "📥 Tải kết quả (.png)",
+                data=ma_hoa_anh(ket_qua_anh, ".png"),
+                file_name=f"scanned_{che_do_chon}.png",
                 mime="image/png",
                 width="stretch",
             )
+
 
     if hien_buoc_trung_gian:
         st.divider()
