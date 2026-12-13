@@ -779,7 +779,7 @@ def _lay_4_goc_toan_khung(chieu_rong: int, chieu_cao: int) -> list[list[float]]:
     ]
 
 
-def _dong_bo_goc_tu_canvas(editor_key: str, file_hash: str) -> None:
+def _dong_bo_goc_tu_canvas(editor_key: str) -> None:
     """Đồng bộ tọa độ 4 góc từ component canvas vào session_state trước khi render lại."""
     trang_thai = st.session_state.get(editor_key)
     if isinstance(trang_thai, dict):
@@ -788,16 +788,7 @@ def _dong_bo_goc_tu_canvas(editor_key: str, file_hash: str) -> None:
             goc_moi = [[round(float(p[0]), 2), round(float(p[1]), 2)] for p in goc]
             st.session_state["manual_corners"] = goc_moi
             st.session_state["user_edited_corners"] = True
-            for idx, (xv, yv) in enumerate(goc_moi):
-                st.session_state[f"num_x_{file_hash}_{idx}"] = float(xv)
-                st.session_state[f"num_y_{file_hash}_{idx}"] = float(yv)
 
-
-def _cap_nhat_o_nhap_toa_do(file_hash: str, bon_goc: list[list[float]]) -> None:
-    """Cập nhật giá trị các ô nhập số theo danh sách 4 góc hiện tại."""
-    for idx, (xv, yv) in enumerate(bon_goc):
-        st.session_state[f"num_x_{file_hash}_{idx}"] = float(xv)
-        st.session_state[f"num_y_{file_hash}_{idx}"] = float(yv)
 
 
 @st.cache_data(show_spinner=False)
@@ -918,13 +909,11 @@ def main() -> None:
         st.session_state["user_edited_corners"] = False
         st.session_state["editor_reset_gen"] = 0
         st.session_state["preview_uri"] = _tao_preview_data_uri(anh_bgr)
-        _cap_nhat_o_nhap_toa_do(file_hash, st.session_state["manual_corners"])
     elif st.session_state.get("active_canny_sig") != canny_sig:
         st.session_state["active_canny_sig"] = canny_sig
         if not st.session_state.get("user_edited_corners", False):
             st.session_state["manual_corners"] = [list(diem) for diem in ket_qua.bon_goc]
             st.session_state["editor_reset_gen"] = st.session_state.get("editor_reset_gen", 0) + 1
-            _cap_nhat_o_nhap_toa_do(file_hash, st.session_state["manual_corners"])
 
     # --- Thông báo cảnh báo gọn ---
     if ket_qua.thieu_goc or ket_qua.can_chinh_thu_cong:
@@ -1001,14 +990,12 @@ def main() -> None:
                     st.session_state["manual_corners"] = [list(diem) for diem in ket_qua.bon_goc]
                     st.session_state["user_edited_corners"] = False
                     st.session_state["editor_reset_gen"] = st.session_state.get("editor_reset_gen", 0) + 1
-                    _cap_nhat_o_nhap_toa_do(file_hash, st.session_state["manual_corners"])
                     st.rerun()
 
                 if b2.button("⬜ Toàn ảnh", width="stretch"):
                     st.session_state["manual_corners"] = _lay_4_goc_toan_khung(chieu_rong_goc, chieu_cao_goc)
                     st.session_state["user_edited_corners"] = True
                     st.session_state["editor_reset_gen"] = st.session_state.get("editor_reset_gen", 0) + 1
-                    _cap_nhat_o_nhap_toa_do(file_hash, st.session_state["manual_corners"])
                     st.rerun()
 
                 if b3.button("📐 Sắp xếp góc", width="stretch"):
@@ -1019,7 +1006,6 @@ def main() -> None:
                         ]
                         st.session_state["user_edited_corners"] = True
                         st.session_state["editor_reset_gen"] = st.session_state.get("editor_reset_gen", 0) + 1
-                        _cap_nhat_o_nhap_toa_do(file_hash, st.session_state["manual_corners"])
                         st.rerun()
                     except Exception as loi:
                         st.error(f"Không thể sắp xếp 4 góc: {loi}")
@@ -1036,7 +1022,7 @@ def main() -> None:
                         "corners": st.session_state["manual_corners"],
                         "pad_ratio": float(le_keo_ngoai_phan_tram) / 100.0,
                     },
-                    on_corners_change=lambda: _dong_bo_goc_tu_canvas(editor_key, file_hash),
+                    on_corners_change=lambda: _dong_bo_goc_tu_canvas(editor_key),
                 )
 
                 if editor_res.corners is not None and len(editor_res.corners) == 4:
@@ -1047,27 +1033,6 @@ def main() -> None:
 
                 bon_goc_hien_tai = st.session_state["manual_corners"]
 
-                st.markdown("<div style='height: 6px;'></div>", unsafe_allow_html=True)
-                with st.expander("🔢 Tinh chỉnh tọa độ 4 góc bằng số (px)"):
-                    ten_goc = ["1. Trên-Trái", "2. Trên-Phải", "3. Dưới-Phải", "4. Dưới-Trái"]
-                    goc_nhap_tay: list[list[float]] = []
-                    for idx, nhan in enumerate(ten_goc):
-                        cx, cy = st.columns(2)
-                        x_key = f"num_x_{file_hash}_{idx}"
-                        y_key = f"num_y_{file_hash}_{idx}"
-                        if x_key not in st.session_state:
-                            st.session_state[x_key] = float(bon_goc_hien_tai[idx][0])
-                        if y_key not in st.session_state:
-                            st.session_state[y_key] = float(bon_goc_hien_tai[idx][1])
-                        x_val = cx.number_input(f"{nhan} — X", step=5.0, key=x_key)
-                        y_val = cy.number_input(f"{nhan} — Y", step=5.0, key=y_key)
-                        goc_nhap_tay.append([float(x_val), float(y_val)])
-
-                    if st.button("✅ Áp dụng tọa độ vừa nhập", type="primary", width="stretch"):
-                        st.session_state["manual_corners"] = goc_nhap_tay
-                        st.session_state["user_edited_corners"] = True
-                        st.session_state["editor_reset_gen"] = st.session_state.get("editor_reset_gen", 0) + 1
-                        st.rerun()
 
             with tab_xoay:
                 st.markdown("**Xoay tài liệu**")
