@@ -1,3 +1,4 @@
-
+.venv_ocr/
 __pycache__/
-*.py[cod]
+*.pyc
+.streamlit/secrets.toml

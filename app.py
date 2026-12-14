@@ -9,6 +9,9 @@ import numpy as np
 import streamlit as st
 from PIL import Image
 
+from ocr_engine import nhan_dien_van_ban, ve_khung_ocr
+from text_export import tao_file_docx, tao_file_txt
+
 from corner_warp import (
     chuan_hoa_4_goc_thu_cong,
     dem_goc_ngoai_bien,
@@ -255,6 +258,18 @@ def _inject_modern_ui_css() -> None:
         div[data-baseweb="slider"] div[role="slider"] {
             background-color: var(--accent-blue) !important;
             box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.16) !important;
+        }
+
+        /* Khu vực OCR và tải tệp */
+        div[data-testid="stDownloadButton"] > button {
+            min-height: 2.8rem !important;
+            white-space: normal !important;
+        }
+        div[data-testid="stTextArea"] textarea {
+            border-radius: 11px !important;
+            border: 1px solid #dbe3f0 !important;
+            line-height: 1.55 !important;
+            background: #ffffff !important;
         }
 
         /* Alert box */
@@ -745,6 +760,197 @@ _CORNER_EDITOR = st.components.v2.component(
     js=_EDITOR_JS,
 )
 
+_OCR_REGION_HTML = """
+<div class="ocr-select-wrap">
+  <div class="ocr-select-help">Kéo chuột trên ảnh để khoanh một vùng văn bản.</div>
+  <div class="ocr-select-stage"><canvas class="ocr-select-canvas"></canvas></div>
+  <div class="ocr-select-status" data-role="ocr-select-status">Chưa chọn vùng</div>
+</div>
+"""
+
+_OCR_REGION_CSS = """
+.ocr-select-wrap {
+  font-family: Inter, system-ui, sans-serif;
+  width: 100%;
+  color: #334155;
+}
+.ocr-select-help {
+  font-size: 13px;
+  margin: 0 0 9px 0;
+  color: #64748b;
+}
+.ocr-select-stage {
+  width: 100%;
+  display: flex;
+  justify-content: center;
+  overflow: hidden;
+  border: 1px solid #dbe3f0;
+  border-radius: 10px;
+  background: #e2e8f0;
+}
+.ocr-select-canvas {
+  display: block;
+  max-width: 100%;
+  cursor: crosshair;
+  touch-action: none;
+}
+.ocr-select-status {
+  margin-top: 8px;
+  font-size: 12px;
+  color: #64748b;
+}
+"""
+
+_OCR_REGION_JS = """
+export default function(component) {
+  const { data, parentElement, setStateValue } = component;
+  if (!data || !data.image_b64) return;
+
+  const canvas = parentElement.querySelector(".ocr-select-canvas");
+  const status = parentElement.querySelector('[data-role="ocr-select-status"]');
+  if (!canvas) return;
+
+  const origW = Math.max(1, Number(data.orig_w || 1));
+  const origH = Math.max(1, Number(data.orig_h || 1));
+  const maxW = Math.max(280, Math.min(760, parentElement.clientWidth || 700));
+  const maxH = 660;
+  const scale = Math.min(maxW / origW, maxH / origH);
+  const drawW = Math.max(1, Math.round(origW * scale));
+  const drawH = Math.max(1, Math.round(origH * scale));
+  const dpr = window.devicePixelRatio || 1;
+
+  canvas.width = Math.round(drawW * dpr);
+  canvas.height = Math.round(drawH * dpr);
+  canvas.style.width = `${drawW}px`;
+  canvas.style.height = `${drawH}px`;
+
+  const ctx = canvas.getContext("2d");
+  const img = new Image();
+  let loaded = false;
+  let dragging = false;
+  let start = null;
+  let current = null;
+  let selection = data.selection || null;
+
+  const draw = () => {
+    if (!loaded) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, drawW, drawH);
+    ctx.drawImage(img, 0, 0, drawW, drawH);
+
+    if (selection && selection.w > 0 && selection.h > 0) {
+      const x = selection.x * scale;
+      const y = selection.y * scale;
+      const w = selection.w * scale;
+      const h = selection.h * scale;
+      ctx.fillStyle = "rgba(37, 99, 235, 0.16)";
+      ctx.fillRect(x, y, w, h);
+      ctx.strokeStyle = "#2563eb";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([]);
+      ctx.strokeRect(x, y, w, h);
+    }
+
+    if (dragging && start && current) {
+      const x = Math.min(start.x, current.x);
+      const y = Math.min(start.y, current.y);
+      const w = Math.abs(current.x - start.x);
+      const h = Math.abs(current.y - start.y);
+      ctx.fillStyle = "rgba(37, 99, 235, 0.18)";
+      ctx.fillRect(x, y, w, h);
+      ctx.strokeStyle = "#1d4ed8";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 4]);
+      ctx.strokeRect(x, y, w, h);
+      ctx.setLineDash([]);
+    }
+  };
+
+  const pos = (evt) => {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: Math.max(0, Math.min(drawW, evt.clientX - rect.left)),
+      y: Math.max(0, Math.min(drawH, evt.clientY - rect.top))
+    };
+  };
+
+  const ac = new AbortController();
+  if (canvas.__ocrSelectAc) canvas.__ocrSelectAc.abort();
+  canvas.__ocrSelectAc = ac;
+  const sig = ac.signal;
+
+  canvas.addEventListener("pointerdown", (evt) => {
+    if (!loaded) return;
+    evt.preventDefault();
+    start = pos(evt);
+    current = start;
+    dragging = true;
+    canvas.setPointerCapture(evt.pointerId);
+    draw();
+  }, { signal: sig });
+
+  canvas.addEventListener("pointermove", (evt) => {
+    if (!dragging) return;
+    current = pos(evt);
+    draw();
+  }, { signal: sig });
+
+  const finish = (evt) => {
+    if (!dragging) return;
+    current = pos(evt);
+    dragging = false;
+    if (canvas.hasPointerCapture(evt.pointerId)) canvas.releasePointerCapture(evt.pointerId);
+
+    const left = Math.min(start.x, current.x);
+    const top = Math.min(start.y, current.y);
+    const width = Math.abs(current.x - start.x);
+    const height = Math.abs(current.y - start.y);
+
+    if (width >= 8 && height >= 8) {
+      selection = {
+        x: Math.max(0, Math.round(left / scale)),
+        y: Math.max(0, Math.round(top / scale)),
+        w: Math.max(1, Math.min(origW, Math.round(width / scale))),
+        h: Math.max(1, Math.min(origH, Math.round(height / scale)))
+      };
+      selection.w = Math.min(selection.w, origW - selection.x);
+      selection.h = Math.min(selection.h, origH - selection.y);
+      setStateValue("selection", selection);
+      if (status) status.textContent = "Đã chọn vùng.";
+    } else {
+      if (status) status.textContent = "Vùng chọn quá nhỏ. Hãy kéo lại.";
+    }
+    start = null;
+    current = null;
+    draw();
+  };
+
+  canvas.addEventListener("pointerup", finish, { signal: sig });
+  canvas.addEventListener("pointercancel", finish, { signal: sig });
+
+  img.onload = () => {
+    loaded = true;
+    draw();
+    if (status) {
+      status.textContent = selection
+        ? "Đã có vùng chọn. Kéo lại nếu muốn thay đổi vùng."
+        : "Chưa chọn vùng";
+    }
+  };
+  img.src = data.image_b64;
+
+  return () => ac.abort();
+}
+"""
+
+_OCR_REGION_EDITOR = st.components.v2.component(
+    "document_ocr_region_selector",
+    html=_OCR_REGION_HTML,
+    css=_OCR_REGION_CSS,
+    js=_OCR_REGION_JS,
+)
+
+
 
 def _tao_preview_data_uri(anh_bgr: np.ndarray, kich_thuoc_toi_da: int = 840) -> str:
     """Nén ảnh xem trước sang Data URI JPEG để tải nhanh vào trình chỉnh 4 góc."""
@@ -823,7 +1029,7 @@ def main() -> None:
                 <div class="sds-logo">📄</div>
                 <div>
                     <h1 class="sds-title">Smart Document Scanner</h1>
-                    <p class="sds-subtitle">Quét tài liệu • Chỉnh vùng giấy • Cải thiện hình ảnh • Xuất tệp</p>
+                    <p class="sds-subtitle">Quét tài liệu • Nhận diện văn bản OCR • Xuất tệp</p>
                 </div>
             </div>
         </div>
@@ -1137,7 +1343,7 @@ def main() -> None:
     else:
         che_do_chon = "mau"
 
-    # --- Cột phải: Kết quả (Ảnh đã chỉnh, So sánh Trước / Sau, Các bước xử lý) + Xuất tệp ở dưới ---
+    # --- Cột phải: Kết quả (Quét tài liệu, So sánh Trước / Sau, Các bước xử lý) + Xuất tệp ở dưới ---
     with col_preview:
         with st.container(border=True):
             st.markdown(
@@ -1158,10 +1364,13 @@ def main() -> None:
             if loi_nan_goc is not None:
                 st.error(f"Không thể nắn phối cảnh với 4 góc hiện tại: {loi_nan_goc}")
 
-            tab_anh_chinh, tab_so_sanh, tab_cac_buoc = st.tabs(
-                ["Ảnh đã chỉnh", "So sánh Trước / Sau", "Các bước xử lý"]
+            tab_anh_chinh, tab_ocr, tab_phan_tich = st.tabs(
+                ["Quét tài liệu", "Quét văn bản", "Phân tích ảnh"],
+                on_change="rerun",
+                key=f"result_tabs_{file_hash}",
             )
 
+            # Tab 1: Kết quả quét tài liệu và tải ảnh/PDF.
             with tab_anh_chinh:
                 if anh_hien_thi is not None and scanned_bgr is not None:
                     st.image(
@@ -1170,82 +1379,330 @@ def main() -> None:
                         width="stretch",
                     )
 
-            with tab_so_sanh:
-                if anh_hien_thi is not None and scanned_bgr is not None:
-                    col_b, col_a = st.columns(2)
-                    col_b.image(_chuyen_sang_rgb(scanned_bgr), caption="Ngay sau nắn phẳng", width="stretch")
-                    col_a.image(anh_hien_thi, caption="Sau khi cải thiện chất lượng", width="stretch")
-                    if goc_da_chuan_hoa is not None:
-                        khung_ve = ve_khung_4_goc(anh_bgr, goc_da_chuan_hoa, le_hien_thi=20)
-                        st.image(
-                            _chuyen_sang_rgb(khung_ve),
-                            caption="4 góc áp dụng",
+                if ket_qua_anh is not None:
+                    st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
+                    with st.container(border=True):
+                        st.markdown("**Xuất tệp**")
+
+                        if len(ket_qua_anh.shape) == 2:
+                            anh_pdf = Image.fromarray(ket_qua_anh)
+                        else:
+                            anh_rgb = cv2.cvtColor(ket_qua_anh, cv2.COLOR_BGR2RGB)
+                            anh_pdf = Image.fromarray(anh_rgb)
+
+                        pdf_buffer = io.BytesIO()
+                        anh_pdf.save(pdf_buffer, format="PDF", resolution=150)
+
+                        dl1, dl2, dl3 = st.columns(3)
+                        dl1.download_button(
+                            "📥 Tải JPG",
+                            data=ma_hoa_anh(ket_qua_anh, ".jpg", chat_luong_jpeg=95),
+                            file_name=f"scanned_{che_do_chon}.jpg",
+                            mime="image/jpeg",
+                            type="primary",
+                            width="stretch",
+                        )
+                        dl2.download_button(
+                            "📥 Tải PNG",
+                            data=ma_hoa_anh(ket_qua_anh, ".png"),
+                            file_name=f"scanned_{che_do_chon}.png",
+                            mime="image/png",
+                            width="stretch",
+                        )
+                        dl3.download_button(
+                            "📄 Tải PDF",
+                            data=pdf_buffer.getvalue(),
+                            file_name=f"scanned_{che_do_chon}.pdf",
+                            mime="application/pdf",
                             width="stretch",
                         )
 
-            with tab_cac_buoc:
-                anh_resize, _, _ = thu_nho_anh_de_tim_goc(anh_bgr)
-                gray = cv2.cvtColor(anh_resize, cv2.COLOR_BGR2GRAY)
-                blur = cv2.GaussianBlur(gray, (5, 5), 0)
-                edges = cv2.Canny(
-                    blur,
-                    50 if nguong_duoi is None else int(nguong_duoi),
-                    150 if nguong_tren is None else int(nguong_tren),
-                )
-                closed_edges = trich_xuat_bien_dong(
-                    anh_resize,
-                    nguong_canny_duoi=nguong_duoi,
-                    nguong_canny_tren=nguong_tren,
-                )
-                _, paper_mask = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            # Tab 2: Cho phép chọn OCR toàn ảnh hoặc khoanh một vùng duy nhất.
+            if tab_ocr.open:
+                with tab_ocr:
+                    anh_ocr = ket_qua_anh if ket_qua_anh is not None else anh_bgr
+                    nguon_ocr = "Ảnh đã xử lý" if ket_qua_anh is not None else "Ảnh gốc"
+                    ocr_image_hash = hashlib.md5(
+                        ma_hoa_anh(anh_ocr, ".png")
+                    ).hexdigest()[:10]
+                    mode_key = f"ocr_mode_{file_hash}_{ocr_image_hash}"
+                    if mode_key not in st.session_state:
+                        st.session_state[mode_key] = "Toàn bộ ảnh"
 
-                s1, s2 = st.columns(2)
-                with s1:
-                    st.image(_chuyen_sang_rgb(anh_bgr), caption="Ảnh gốc (EXIF)", width="stretch")
-                    st.image(blur, caption="Gaussian Blur", width="stretch")
-                    st.image(closed_edges, caption="Morphological Closing", width="stretch")
-                with s2:
-                    st.image(gray, caption="Grayscale", width="stretch")
-                    st.image(edges, caption="Canny Edge", width="stretch")
-                    st.image(paper_mask, caption="Phân ngưỡng Otsu", width="stretch")
+                    with st.container(border=True):
+                        info_col, mode_col = st.columns([1.5, 1.4], vertical_alignment="center")
+                        with info_col:
+                            st.markdown(f"**Nguồn nhận diện:** {nguon_ocr}")
+                            st.caption(
+                                f"Kích thước ảnh: {anh_ocr.shape[1]} × "
+                                f"{anh_ocr.shape[0]} px"
+                            )
+                        with mode_col:
+                            st.radio(
+                                "Phạm vi nhận diện",
+                                options=["Toàn bộ ảnh", "Khoanh một vùng"],
+                                horizontal=True,
+                                key=mode_key,
+                                label_visibility="visible",
+                            )
 
-        if ket_qua_anh is not None:
-            st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
-            with st.container(border=True):
-                st.markdown("**Xuất tệp**")
+                        if st.session_state[mode_key] == "Toàn bộ ảnh":
+                            # OCR toàn trang tự chạy một lần cho mỗi ảnh; giữ kết quả khi đổi tab.
+                            full_result_key = f"ocr_full_result_{file_hash}_{ocr_image_hash}"
+                            full_status_key = f"ocr_full_status_{file_hash}_{ocr_image_hash}"
+                            full_error_key = f"ocr_full_error_{file_hash}_{ocr_image_hash}"
 
-                if len(ket_qua_anh.shape) == 2:
-                    anh_pdf = Image.fromarray(ket_qua_anh)
-                else:
-                    anh_rgb = cv2.cvtColor(ket_qua_anh, cv2.COLOR_BGR2RGB)
-                    anh_pdf = Image.fromarray(anh_rgb)
+                            if full_status_key not in st.session_state:
+                                try:
+                                    with st.spinner("Đang nhận diện văn bản trên toàn bộ ảnh..."):
+                                        full_result = nhan_dien_van_ban(anh_ocr)
+                                    st.session_state[full_result_key] = full_result
+                                    st.session_state[full_status_key] = "done" if full_result else "empty"
+                                except ImportError as loi:
+                                    st.session_state[full_status_key] = "error"
+                                    st.session_state[full_error_key] = str(loi)
+                                except Exception as loi:
+                                    st.session_state[full_status_key] = "error"
+                                    st.session_state[full_error_key] = str(loi)
 
-                pdf_buffer = io.BytesIO()
-                anh_pdf.save(pdf_buffer, format="PDF", resolution=150)
+                            if st.session_state.get(full_status_key) == "error":
+                                st.error(
+                                    "Chưa thể nhận diện văn bản. Chi tiết: "
+                                    + st.session_state.get(full_error_key, "Lỗi không xác định.")
+                                )
+                            else:
+                                full_result = st.session_state.get(full_result_key, [])
+                                if not full_result:
+                                    st.warning("Không tìm thấy văn bản phù hợp trên ảnh. Hãy thử ảnh rõ nét hơn.")
+                                else:
+                                    st.markdown("**Vùng văn bản được phát hiện**")
+                                    full_preview = ve_khung_ocr(anh_ocr, full_result)
+                                    st.image(
+                                        _chuyen_sang_rgb(full_preview),
+                                        caption=f"Đã phát hiện {len(full_result)} dòng/vùng văn bản trên toàn ảnh",
+                                        width="stretch",
+                                    )
+                                    full_text_key = f"ocr_full_text_{file_hash}_{ocr_image_hash}"
+                                    if full_text_key not in st.session_state:
+                                        st.session_state[full_text_key] = "\n".join(
+                                            item["text"] for item in full_result
+                                        )
+                                    st.markdown("**Kiểm tra và chỉnh sửa nội dung**")
+                                    st.text_area(
+                                        "Văn bản nhận diện",
+                                        height=230,
+                                        key=full_text_key,
+                                        placeholder="Văn bản nhận diện sẽ xuất hiện ở đây...",
+                                    )
+                                    full_edited_text = st.session_state.get(full_text_key, "")
+                                    full_ex1, full_ex2 = st.columns(2)
+                                    full_ex1.download_button(
+                                        "📄 Tải tệp TXT",
+                                        data=tao_file_txt(full_edited_text),
+                                        file_name="van_ban_nhan_dien_toan_anh.txt",
+                                        mime="text/plain",
+                                        width="stretch",
+                                    )
+                                    try:
+                                        full_docx = tao_file_docx(full_edited_text)
+                                        full_ex2.download_button(
+                                            "📝 Tải tệp Word",
+                                            data=full_docx,
+                                            file_name="van_ban_nhan_dien_toan_anh.docx",
+                                            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                            type="primary",
+                                            width="stretch",
+                                        )
+                                    except ImportError:
+                                        full_ex2.warning("Chưa cài thư viện python-docx.")
 
-                dl1, dl2, dl3 = st.columns(3)
-                dl1.download_button(
-                    "📥 Tải JPG",
-                    data=ma_hoa_anh(ket_qua_anh, ".jpg", chat_luong_jpeg=95),
-                    file_name=f"scanned_{che_do_chon}.jpg",
-                    mime="image/jpeg",
-                    type="primary",
-                    width="stretch",
-                )
-                dl2.download_button(
-                    "📥 Tải PNG",
-                    data=ma_hoa_anh(ket_qua_anh, ".png"),
-                    file_name=f"scanned_{che_do_chon}.png",
-                    mime="image/png",
-                    width="stretch",
-                )
-                dl3.download_button(
-                    "📄 Tải PDF",
-                    data=pdf_buffer.getvalue(),
-                    file_name=f"scanned_{che_do_chon}.pdf",
-                    mime="application/pdf",
-                    width="stretch",
-                )
+                        else:
+                            # Chọn đúng một vùng; vùng mới thay thế vùng cũ.
+                            region_key = f"ocr_region_{file_hash}_{ocr_image_hash}"
+                            region_editor_key = f"ocr_region_editor_{file_hash}_{ocr_image_hash}"
+                            status_key = f"ocr_region_status_{file_hash}_{ocr_image_hash}"
+                            error_key = f"ocr_region_error_{file_hash}_{ocr_image_hash}"
+                            text_key = f"ocr_region_text_{file_hash}_{ocr_image_hash}"
+
+                            preview_uri = _tao_preview_data_uri(anh_ocr, kich_thuoc_toi_da=1000)
+                            current_region = st.session_state.get(region_key)
+                            region_res = _OCR_REGION_EDITOR(
+                                key=region_editor_key,
+                                data={
+                                    "image_b64": preview_uri,
+                                    "orig_w": int(anh_ocr.shape[1]),
+                                    "orig_h": int(anh_ocr.shape[0]),
+                                    "selection": current_region,
+                                },
+                            )
+
+                            selected_region = getattr(region_res, "selection", None)
+                            if isinstance(selected_region, dict):
+                                try:
+                                    selected_region = {
+                                        "x": max(0, int(selected_region["x"])),
+                                        "y": max(0, int(selected_region["y"])),
+                                        "w": max(1, int(selected_region["w"])),
+                                        "h": max(1, int(selected_region["h"])),
+                                    }
+                                    if selected_region != current_region:
+                                        st.session_state[region_key] = selected_region
+                                        st.session_state.pop(status_key, None)
+                                        st.session_state.pop(error_key, None)
+                                        st.session_state.pop(text_key, None)
+                                except (KeyError, TypeError, ValueError):
+                                    selected_region = current_region
+                            else:
+                                selected_region = current_region
+
+                            if not selected_region:
+                                st.info("Khoanh một hình chữ nhật quanh vùng văn bản cần nhận diện.")
+                            else:
+                                x = max(0, min(int(selected_region["x"]), anh_ocr.shape[1] - 1))
+                                y = max(0, min(int(selected_region["y"]), anh_ocr.shape[0] - 1))
+                                w = max(1, min(int(selected_region["w"]), anh_ocr.shape[1] - x))
+                                h = max(1, min(int(selected_region["h"]), anh_ocr.shape[0] - y))
+                                crop_ocr = anh_ocr[y:y + h, x:x + w]
+
+                                if crop_ocr.size == 0:
+                                    st.warning("Vùng chọn không hợp lệ. Hãy khoanh lại vùng khác.")
+                                else:
+                                    crop_hash = hashlib.md5(ma_hoa_anh(crop_ocr, ".png")).hexdigest()[:10]
+                                    result_key = f"ocr_region_result_{file_hash}_{ocr_image_hash}_{crop_hash}"
+                                    crop_status_key = f"{status_key}_{crop_hash}"
+                                    crop_error_key = f"{error_key}_{crop_hash}"
+                                    crop_text_key = f"{text_key}_{crop_hash}"
+
+                                    if crop_status_key not in st.session_state:
+                                        try:
+                                            with st.spinner("Đang nhận diện vùng văn bản đã chọn..."):
+                                                region_result = nhan_dien_van_ban(crop_ocr)
+                                            st.session_state[result_key] = region_result
+                                            st.session_state[crop_status_key] = "done" if region_result else "empty"
+                                        except ImportError as loi:
+                                            st.session_state[crop_status_key] = "error"
+                                            st.session_state[crop_error_key] = str(loi)
+                                        except Exception as loi:
+                                            st.session_state[crop_status_key] = "error"
+                                            st.session_state[crop_error_key] = str(loi)
+
+                                    if st.session_state.get(crop_status_key) == "error":
+                                        st.error(
+                                            "Chưa thể nhận diện vùng đã chọn. Chi tiết: "
+                                            + st.session_state.get(crop_error_key, "Lỗi không xác định.")
+                                        )
+                                    else:
+                                        region_result = st.session_state.get(result_key, [])
+                                        if not region_result:
+                                            st.warning("Không tìm thấy văn bản trong vùng đã chọn. Hãy khoanh lại vùng rõ nét hơn.")
+                                        else:
+                                            st.markdown("**Vùng được chọn để nhận diện**")
+                                            st.image(
+                                                _chuyen_sang_rgb(crop_ocr),
+                                                caption=f"Vùng cắt • {w} × {h} px",
+                                                width="stretch",
+                                            )
+                                            recognized_text = "\n".join(item["text"] for item in region_result)
+                                            if crop_text_key not in st.session_state:
+                                                st.session_state[crop_text_key] = recognized_text
+                                            st.markdown("**Kiểm tra và chỉnh sửa nội dung**")
+                                            st.text_area(
+                                                "Văn bản nhận diện",
+                                                height=230,
+                                                key=crop_text_key,
+                                                placeholder="Văn bản nhận diện sẽ xuất hiện ở đây...",
+                                            )
+                                            edited_text = st.session_state.get(crop_text_key, "")
+                                            ex1, ex2 = st.columns(2)
+                                            ex1.download_button(
+                                                "📄 Tải tệp TXT",
+                                                data=tao_file_txt(edited_text),
+                                                file_name="van_ban_nhan_dien_vung_chon.txt",
+                                                mime="text/plain",
+                                                width="stretch",
+                                            )
+                                            try:
+                                                docx_data = tao_file_docx(edited_text)
+                                                ex2.download_button(
+                                                    "📝 Tải tệp Word",
+                                                    data=docx_data,
+                                                    file_name="van_ban_nhan_dien_vung_chon.docx",
+                                                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                                    type="primary",
+                                                    width="stretch",
+                                                )
+                                            except ImportError:
+                                                ex2.warning("Chưa cài thư viện python-docx.")
+
+            # Tab 3: Gom phần so sánh và các bước xử lý ảnh vào cùng một tab.
+            if tab_phan_tich.open:
+                with tab_phan_tich:
+                    tab_so_sanh, tab_cac_buoc = st.tabs(
+                        ["So sánh Trước / Sau", "Các bước xử lý"]
+                    )
+
+                    with tab_so_sanh:
+                        if anh_hien_thi is not None and scanned_bgr is not None:
+                            col_b, col_a = st.columns(2)
+                            col_b.image(
+                                _chuyen_sang_rgb(scanned_bgr),
+                                caption="Ngay sau nắn phẳng",
+                                width="stretch",
+                            )
+                            col_a.image(
+                                anh_hien_thi,
+                                caption="Sau khi cải thiện chất lượng",
+                                width="stretch",
+                            )
+                            if goc_da_chuan_hoa is not None:
+                                khung_ve = ve_khung_4_goc(
+                                    anh_bgr, goc_da_chuan_hoa, le_hien_thi=20
+                                )
+                                st.image(
+                                    _chuyen_sang_rgb(khung_ve),
+                                    caption="4 góc áp dụng",
+                                    width="stretch",
+                                )
+
+                    with tab_cac_buoc:
+                        anh_resize, _, _ = thu_nho_anh_de_tim_goc(anh_bgr)
+                        gray = cv2.cvtColor(anh_resize, cv2.COLOR_BGR2GRAY)
+                        blur = cv2.GaussianBlur(gray, (5, 5), 0)
+                        edges = cv2.Canny(
+                            blur,
+                            50 if nguong_duoi is None else int(nguong_duoi),
+                            150 if nguong_tren is None else int(nguong_tren),
+                        )
+                        closed_edges = trich_xuat_bien_dong(
+                            anh_resize,
+                            nguong_canny_duoi=nguong_duoi,
+                            nguong_canny_tren=nguong_tren,
+                        )
+                        _, paper_mask = cv2.threshold(
+                            blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+                        )
+
+                        s1, s2 = st.columns(2)
+                        with s1:
+                            st.image(
+                                _chuyen_sang_rgb(anh_bgr),
+                                caption="Ảnh gốc (EXIF)",
+                                width="stretch",
+                            )
+                            st.image(blur, caption="Gaussian Blur", width="stretch")
+                            st.image(
+                                closed_edges,
+                                caption="Morphological Closing",
+                                width="stretch",
+                            )
+                        with s2:
+                            st.image(gray, caption="Grayscale", width="stretch")
+                            st.image(edges, caption="Canny Edge", width="stretch")
+                            st.image(
+                                paper_mask,
+                                caption="Phân ngưỡng Otsu",
+                                width="stretch",
+                            )
 
     # --- Bước trung gian khi bật tùy chọn trong Cài đặt nâng cao ---
     if hien_buoc_trung_gian:
