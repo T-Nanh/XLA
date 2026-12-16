@@ -15,6 +15,7 @@ def _tim_tesseract() -> str:
     candidates = [
         env_path,
         shutil.which("tesseract"),
+        r"D:\SmartDocumentScanner\TEST\tesseract.exe",
         r"C:\Program Files\Tesseract-OCR\tesseract.exe",
         r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
     ]
@@ -38,6 +39,7 @@ def _tai_tesseract():
         ) from exc
 
     pytesseract.pytesseract.tesseract_cmd = _tim_tesseract()
+
     try:
         langs = set(pytesseract.get_languages(config=""))
     except Exception as exc:
