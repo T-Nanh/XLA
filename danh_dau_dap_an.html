@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Đánh đáp án 4 góc – Smart Document Scanner</title>
+<style>
+  :root { --xanh:#2563eb; --xanh-dam:#1d4ed8; --nen:#f8fafc; --vien:#e2e8f0; --chu:#0f172a; --phu:#64748b; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--nen); color:var(--chu); }
+  header { background:#fff; border-bottom:1px solid var(--vien); padding:12px 22px; display:flex; align-items:center; gap:12px; }
+  header .logo { width:34px; height:34px; border-radius:10px; background:linear-gradient(135deg,#2563eb,#4f46e5); color:#fff;
+    display:flex; align-items:center; justify-content:center; font-size:17px; }
+  header h1 { font-size:1.05rem; margin:0; }
+  header p { margin:2px 0 0; font-size:.8rem; color:var(--phu); }
+  main { max-width:1500px; margin:0 auto; padding:18px 22px 40px; }
+  .the { background:#fff; border:1px solid var(--vien); border-radius:14px; padding:16px 18px; box-shadow:0 4px 20px -2px rgba(15,23,42,.04); }
+  .hang { display:flex; flex-wrap:wrap; gap:14px; align-items:flex-end; }
+  label.o { display:flex; flex-direction:column; gap:5px; font-size:.8rem; font-weight:600; color:#334155; }
+  input[type=number], input[type=text] { border:1px solid #cbd5e1; border-radius:9px; padding:8px 10px; font:inherit; font-size:.9rem; width:200px; }
+  input[type=number] { width:110px; }
+  button { font:inherit; font-size:.86rem; font-weight:600; border-radius:9px; padding:8px 14px; border:1px solid var(--vien);
+    background:#fff; color:var(--chu); cursor:pointer; }
+  button:hover { border-color:#93c5fd; color:var(--xanh); }
+  button.chinh { background:var(--xanh); color:#fff; border-color:var(--xanh); }
+  button.chinh:hover { background:var(--xanh-dam); color:#fff; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .nho { font-size:.8rem; color:var(--phu); line-height:1.5; }
+  .canh-bao { background:#fffbeb; border:1px solid #fde68a; color:#92400e; border-radius:10px; padding:9px 12px; font-size:.84rem; margin-top:10px; }
+  .luoi { display:grid; grid-template-columns: minmax(0,1fr) 340px; gap:16px; margin-top:16px; }
+  @media (max-width: 1000px) { .luoi { grid-template-columns: 1fr; } }
+  #khung-ve { background:#1e293b; border-radius:14px; padding:10px; display:flex; justify-content:center; align-items:center; min-height:420px; }
+  canvas { display:block; cursor:crosshair; border-radius:8px; touch-action:none; }
+  .tien-do { height:8px; background:#e2e8f0; border-radius:99px; overflow:hidden; margin:8px 0 4px; }
+  .tien-do > div { height:100%; background:var(--xanh); width:0; transition:width .2s; }
+  .so { font-size:1.6rem; font-weight:800; }
+  .ten-anh { font-weight:600; word-break:break-all; font-size:.9rem; margin:10px 0 2px; }
+  .ds-to { margin:10px 0; padding:0; list-style:none; font-size:.85rem; }
+  .ds-to li { padding:5px 8px; border-radius:8px; background:#f1f5f9; margin-bottom:5px; display:flex; justify-content:space-between; align-items:center; }
+  .ds-to li button { padding:2px 8px; font-size:.75rem; }
+  .nut-luoi { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:8px; }
+  .nut-luoi .rong { grid-column: 1 / -1; }
+  kbd { background:#f1f5f9; border:1px solid #cbd5e1; border-bottom-width:2px; border-radius:5px; padding:0 5px; font-size:.75rem; }
+  .quy-tac { font-size:.8rem; color:#334155; line-height:1.55; margin:0; padding-left:18px; }
+  .trang-thai { display:inline-block; font-size:.72rem; font-weight:700; padding:2px 8px; border-radius:99px; }
+  .tt-xong { background:#dcfce7; color:#166534; } .tt-chua { background:#f1f5f9; color:#475569; } .tt-bo { background:#fee2e2; color:#991b1b; }
+  .an { display:none !important; }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">📐</div>
+  <div>
+    <h1>Đánh đáp án 4 góc (độc lập với app)</h1>
+    <p>Tự bấm 4 góc từng tờ giấy, không nhìn khung của app. Xong thì tải tệp đáp án JSON và nạp vào chế độ Hàng loạt.</p>
+  </div>
+</header>
+<main>
+  <!-- Bước 1: chọn ảnh -->
+  <section class="the" id="buoc-chon">
+    <div class="hang">
+      <label class="o">Thư mục ảnh
+        <input type="file" id="chon-thu-muc" webkitdirectory multiple>
+      </label>
+      <label class="o">Hoặc chọn nhiều ảnh
+        <input type="file" id="chon-anh" multiple accept="image/*">
+      </label>
+      <label class="o">Số ảnh lấy ngẫu nhiên
+        <input type="number" id="so-mau" value="50" min="1">
+      </label>
+      <label class="o">Tên bộ (hiện trong bảng kết quả)
+        <input type="text" id="ten-bo" value="Đáp án độc lập">
+      </label>
+      <button class="chinh" id="bat-dau" disabled>Bắt đầu đánh</button>
+      <button id="tiep-tuc" class="an">Tiếp tục phiên trước</button>
+    </div>
+    <p class="nho" id="thong-tin-chon" style="margin:10px 0 0">Chưa chọn ảnh. Ảnh chỉ được mở trong trình duyệt này, không gửi đi đâu.</p>
+    <div class="nho" style="margin-top:8px">Đang làm dở ở máy khác? <label style="color:var(--xanh);cursor:pointer;text-decoration:underline">
+      nạp tệp đáp án đã tải<input type="file" id="nap-json" accept=".json,application/json" class="an"></label>
+      (các ảnh đã đánh trong tệp sẽ được giữ nguyên).</div>
+    <div id="canh-bao-chon"></div>
+  </section>
+
+  <!-- Bước 2: đánh góc -->
+  <section class="luoi an" id="buoc-danh">
+    <div id="khung-ve"><canvas id="ve"></canvas></div>
+    <aside class="the">
+      <div class="nho">Tiến độ</div>
+      <div><span class="so" id="so-xong">0</span> <span class="nho" id="so-tong">/ 0 ảnh đã đánh</span></div>
+      <div class="tien-do"><div id="thanh"></div></div>
+      <div class="ten-anh" id="ten-anh">–</div>
+      <div><span class="trang-thai tt-chua" id="tt-anh">chưa đánh</span> <span class="nho" id="vi-tri"></span></div>
+      <ul class="ds-to" id="ds-to"></ul>
+      <p class="nho" id="goi-y">Bấm lần lượt 4 góc của tờ thứ nhất (thứ tự nào cũng được).</p>
+      <div class="nut-luoi">
+        <button id="truoc">← Ảnh trước</button>
+        <button class="chinh" id="sau">Lưu, ảnh tiếp →</button>
+        <button id="hoan-tac">Hoàn tác điểm</button>
+        <button id="xoa-anh">Xóa các tờ ảnh này</button>
+        <button id="bo-qua" class="rong">Bỏ qua ảnh này (không đưa vào đáp án)</button>
+        <button class="chinh rong" id="tai-json">⬇️ Tải tệp đáp án (JSON)</button>
+      </div>
+      <p class="nho" style="margin:10px 0 6px">Phím tắt: <kbd>Enter</kbd> lưu &amp; tiếp · <kbd>←</kbd> ảnh trước ·
+        <kbd>Z</kbd> hoàn tác · <kbd>B</kbd> bỏ qua. Lăn chuột trên ảnh để phóng to.</p>
+      <details open>
+        <summary class="nho" style="cursor:pointer;font-weight:600">Quy tắc đánh</summary>
+        <ul class="quy-tac">
+          <li>Đánh <b>mọi tờ nhìn thấy trọn vẹn</b> (kể cả tờ nằm trên cùng của một chồng).</li>
+          <li>Tờ <b>bị tờ khác đè lên</b>: không đánh (app được tách thêm tờ này nhưng không bị tính là thừa).</li>
+          <li>Góc giấy <b>nằm ngoài ảnh</b>: bấm vào vùng xám đúng chỗ góc lẽ ra phải nằm (kéo dài theo mép giấy).</li>
+          <li>Bấm đúng <b>mép giấy</b>, không phải mép chữ hay bóng đổ. Dùng ô phóng to ở góc để bấm chính xác.</li>
+          <li>Sách, ảnh mờ không rõ mép, ảnh không có tờ giấy: <b>Bỏ qua</b>.</li>
+        </ul>
+      </details>
+    </aside>
+  </section>
+</main>
+
+<script>
+/* ------------------------------------------------------------------ MD5 (để khớp khóa với app: md5 nội dung tệp ảnh) */
+function md5Bytes(bytes) {
+  const K = new Uint32Array(64), S = [7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];
+  for (let i = 0; i < 64; i++) K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) >>> 0;
+  const n = bytes.length, total = (((n + 8) >>> 6) + 1) * 64;
+  const buf = new Uint8Array(total); buf.set(bytes); buf[n] = 0x80;
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(total - 8, (n * 8) >>> 0, true); dv.setUint32(total - 4, Math.floor(n / 536870912) >>> 0, true);
+  let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+  const M = new Uint32Array(16);
+  for (let off = 0; off < total; off += 64) {
+    for (let j = 0; j < 16; j++) M[j] = dv.getUint32(off + j * 4, true);
+    let A = a0, B = b0, C = c0, D = d0;
+    for (let i = 0; i < 64; i++) {
+      let F, g;
+      if (i < 16) { F = (B & C) | (~B & D); g = i; }
+      else if (i < 32) { F = (D & B) | (~D & C); g = (5 * i + 1) % 16; }
+      else if (i < 48) { F = B ^ C ^ D; g = (3 * i + 5) % 16; }
+      else { F = C ^ (B | ~D); g = (7 * i) % 16; }
+      F = (F + A + K[i] + M[g]) >>> 0;
+      A = D; D = C; C = B;
+      B = (B + ((F << S[i]) | (F >>> (32 - S[i])))) >>> 0;
+    }
+    a0 = (a0 + A) >>> 0; b0 = (b0 + B) >>> 0; c0 = (c0 + C) >>> 0; d0 = (d0 + D) >>> 0;
+  }
+  let hex = "";
+  for (const v of [a0, b0, c0, d0]) for (let k = 0; k < 4; k++) hex += ((v >>> (8 * k)) & 255).toString(16).padStart(2, "0");
+  return hex;
+}
+
+/* ------------------------------------------------------------------ trạng thái */
+const KHOA_LUU = "sds_dap_an_doc_lap_v1";
+const DUOI = /\.(jpe?g|png|webp|bmp|gif)$/i;
+const MAU = ["#22c55e", "#3b82f6", "#f97316", "#a855f7", "#ec4899", "#14b8a6"];
+const DEM = 0.22;              // vùng xám quanh ảnh (tỉ lệ cạnh) để bấm góc nằm ngoài ảnh
+
+let tepChon = [];              // File[]
+let phien = null;              // {bo, mau: [ten], nhan: {ten: {md5, to:[[ [x,y]x4 ]], tt}} }
+let viTri = 0;
+let anh = null, md5Hien = null, dangBam = [];
+let tiLe = 1, dichX = 0, dichY = 0, phong = 1, tamPhong = null, chuot = null;
+const $ = (id) => document.getElementById(id);
+const ve = $("ve"), ctx = ve.getContext("2d");
+
+function luuPhien() { try { localStorage.setItem(KHOA_LUU, JSON.stringify(phien)); } catch (e) { /* trình duyệt chặn bộ nhớ: bỏ qua */ } }
+function docPhien() { try { return JSON.parse(localStorage.getItem(KHOA_LUU) || "null"); } catch (e) { return null; } }
+
+/* ------------------------------------------------------------------ bước 1 */
+function nhanTep(ds) {
+  const anhDuoc = [...ds].filter(f => DUOI.test(f.name));
+  const heic = [...ds].filter(f => /\.(heic|heif)$/i.test(f.name)).length;
+  tepChon = anhDuoc;
+  $("thong-tin-chon").textContent = anhDuoc.length
+    ? `Đã chọn ${anhDuoc.length} ảnh. Ảnh chỉ được mở trong trình duyệt này, không gửi đi đâu.`
+    : "Không thấy ảnh (.jpg, .png, .webp) nào.";
+  $("canh-bao-chon").innerHTML = heic
+    ? `<div class="canh-bao">${heic} ảnh HEIC bị bỏ qua vì trình duyệt không mở được. Muốn đánh thì đổi sang JPG trước.</div>` : "";
+  $("bat-dau").disabled = !anhDuoc.length;
+  const cu = docPhien();
+  const coTheTiep = cu && cu.mau && cu.mau.length && cu.mau.every(t => anhDuoc.some(f => f.name === t));
+  $("tiep-tuc").classList.toggle("an", !coTheTiep);
+  if (coTheTiep) {
+    const xong = Object.values(cu.nhan).filter(v => v.tt === "xong").length;
+    $("tiep-tuc").textContent = `Tiếp tục phiên trước (${xong}/${cu.mau.length} ảnh đã đánh)`;
+  }
+}
+$("chon-thu-muc").addEventListener("change", e => nhanTep(e.target.files));
+$("chon-anh").addEventListener("change", e => nhanTep(e.target.files));
+
+$("bat-dau").addEventListener("click", () => {
+  const cu = docPhien();
+  if (cu && Object.values(cu.nhan || {}).some(v => v.tt === "xong") &&
+      !confirm("Bắt đầu phiên mới sẽ xóa phiên đang làm dở trong trình duyệt (tệp JSON đã tải về không bị ảnh hưởng). Tiếp tục?")) return;
+  const n = Math.max(1, Math.min(tepChon.length, parseInt($("so-mau").value || "50", 10)));
+  const xao = tepChon.map(f => f.name);
+  for (let i = xao.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [xao[i], xao[j]] = [xao[j], xao[i]]; }
+  phien = { bo: $("ten-bo").value.trim() || "Đáp án độc lập", mau: xao.slice(0, n), nhan: {} };
+  luuPhien(); vaoDanh(0);
+});
+$("tiep-tuc").addEventListener("click", () => {
+  phien = docPhien();
+  const dau = phien.mau.findIndex(t => !phien.nhan[t] || phien.nhan[t].tt === "chua");
+  vaoDanh(dau < 0 ? 0 : dau);
+});
+$("nap-json").addEventListener("change", async e => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    const d = JSON.parse(await f.text());
+    const ds = Object.entries(d.anh || {});
+    if (!ds.length) throw new Error("tệp không có mục 'anh'");
+    const cu = docPhien() || { bo: $("ten-bo").value, mau: [], nhan: {} };
+    for (const [md5, v] of ds) {
+      cu.nhan[v.ten] = { md5, to: v.to, tt: "xong" };
+      if (!cu.mau.includes(v.ten)) cu.mau.push(v.ten);
+      if (v.bo) cu.bo = v.bo;
+    }
+    phien = cu; luuPhien();
+    alert(`Đã nạp ${ds.length} ảnh đã đánh. Giờ chọn lại thư mục ảnh rồi bấm "Tiếp tục phiên trước".`);
+    if (tepChon.length) nhanTep(tepChon);
+  } catch (err) { alert("Không đọc được tệp đáp án: " + err.message); }
+});
+
+/* ------------------------------------------------------------------ bước 2: vẽ và bấm */
+function vaoDanh(i) {
+  $("buoc-danh").classList.remove("an");
+  moAnh(i);
+}
+
+async function moAnh(i) {
+  viTri = Math.max(0, Math.min(phien.mau.length - 1, i));
+  const ten = phien.mau[viTri];
+  const f = tepChon.find(x => x.name === ten);
+  dangBam = []; phong = 1; tamPhong = null;
+  if (!f) { $("ten-anh").textContent = ten + " (không tìm thấy trong thư mục đã chọn)"; return; }
+  const bytes = new Uint8Array(await f.arrayBuffer());
+  md5Hien = md5Bytes(bytes);
+  const url = URL.createObjectURL(new Blob([bytes], { type: f.type || "image/jpeg" }));
+  const img = new Image();
+  img.onload = () => { anh = img; if (!phien.nhan[ten]) phien.nhan[ten] = { md5: md5Hien, to: [], tt: "chua" };
+                       phien.nhan[ten].md5 = md5Hien; boTri(); capNhatBen(); veLai(); };
+  img.onerror = () => { $("ten-anh").textContent = ten + " (trình duyệt không mở được ảnh này – hãy bỏ qua)"; };
+  img.src = url;
+}
+
+function boTri() {
+  // canvas = ảnh + vùng xám DEM mỗi bên, vừa khung hiển thị
+  const W = anh.naturalWidth, H = anh.naturalHeight;
+  const rongTG = W * (1 + 2 * DEM), caoTG = H * (1 + 2 * DEM);
+  const rongMax = $("khung-ve").clientWidth - 20, caoMax = Math.max(420, window.innerHeight - 140);
+  tiLe = Math.min(rongMax / rongTG, caoMax / caoTG);
+  const dpr = window.devicePixelRatio || 1;
+  ve.style.width = Math.round(rongTG * tiLe) + "px"; ve.style.height = Math.round(caoTG * tiLe) + "px";
+  ve.width = Math.round(rongTG * tiLe * dpr); ve.height = Math.round(caoTG * tiLe * dpr);
+  dichX = W * DEM; dichY = H * DEM;
+}
+
+// tọa độ ảnh (px gốc) <-> tọa độ canvas (px CSS), có tính phóng to quanh tamPhong
+function sangCanvas(x, y) {
+  let cx = (x + dichX) * tiLe, cy = (y + dichY) * tiLe;
+  if (tamPhong) { cx = (cx - tamPhong[0]) * phong + tamPhong[0]; cy = (cy - tamPhong[1]) * phong + tamPhong[1]; }
+  return [cx, cy];
+}
+function sangAnh(cx, cy) {
+  if (tamPhong) { cx = (cx - tamPhong[0]) / phong + tamPhong[0]; cy = (cy - tamPhong[1]) / phong + tamPhong[1]; }
+  return [cx / tiLe - dichX, cy / tiLe - dichY];
+}
+
+function veLai() {
+  if (!anh) return;
+  const dpr = window.devicePixelRatio || 1, W = anh.naturalWidth, H = anh.naturalHeight;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const cw = ve.width / dpr, ch = ve.height / dpr;
+  ctx.fillStyle = "#334155"; ctx.fillRect(0, 0, cw, ch);
+  const [x0, y0] = sangCanvas(0, 0), [x1, y1] = sangCanvas(W, H);
+  ctx.drawImage(anh, x0, y0, x1 - x0, y1 - y0);
+  ctx.setLineDash([6, 4]); ctx.strokeStyle = "rgba(255,255,255,.7)"; ctx.lineWidth = 1; ctx.strokeRect(x0, y0, x1 - x0, y1 - y0); ctx.setLineDash([]);
+  const muc = phien.nhan[phien.mau[viTri]];
+  (muc ? muc.to : []).forEach((q, k) => {
+    const p = q.map(([u, v]) => sangCanvas(u * W, v * H));
+    ctx.beginPath(); p.forEach(([a, b], j) => j ? ctx.lineTo(a, b) : ctx.moveTo(a, b)); ctx.closePath();
+    ctx.fillStyle = MAU[k % MAU.length] + "33"; ctx.fill(); ctx.strokeStyle = MAU[k % MAU.length]; ctx.lineWidth = 2.5; ctx.stroke();
+    const tx = p.reduce((s, a) => s + a[0], 0) / 4, ty = p.reduce((s, a) => s + a[1], 0) / 4;
+    ctx.font = "bold 28px Inter, sans-serif"; ctx.fillStyle = "#fff"; ctx.strokeStyle = MAU[k % MAU.length]; ctx.lineWidth = 5;
+    ctx.strokeText(String(k + 1), tx - 8, ty + 10); ctx.fillText(String(k + 1), tx - 8, ty + 10);
+  });
+  if (dangBam.length) {
+    const p = dangBam.map(([u, v]) => sangCanvas(u, v));
+    ctx.beginPath(); p.forEach(([a, b], j) => j ? ctx.lineTo(a, b) : ctx.moveTo(a, b));
+    if (chuot) ctx.lineTo(chuot[0], chuot[1]);
+    ctx.strokeStyle = "#facc15"; ctx.lineWidth = 2; ctx.stroke();
+    p.forEach(([a, b]) => { ctx.beginPath(); ctx.arc(a, b, 5, 0, 7); ctx.fillStyle = "#facc15"; ctx.fill(); });
+  }
+  veKinhLup(cw);
+}
+
+function veKinhLup(cw) {
+  // ô phóng to quanh con trỏ để bấm đúng mép giấy
+  if (!chuot) return;
+  const R = 75, Z = 3, lx = chuot[0] < cw / 2 ? cw - R - 12 : R + 12, ly = R + 12;
+  const [ix, iy] = sangAnh(chuot[0], chuot[1]);
+  const W = anh.naturalWidth, H = anh.naturalHeight;
+  const tlCanvas = tiLe * (tamPhong ? phong : 1);
+  ctx.save(); ctx.beginPath(); ctx.arc(lx, ly, R, 0, 7); ctx.clip();
+  ctx.fillStyle = "#334155"; ctx.fillRect(lx - R, ly - R, 2 * R, 2 * R);
+  const k = tlCanvas * Z;
+  ctx.drawImage(anh, lx - ix * k, ly - iy * k, W * k, H * k);
+  ctx.strokeStyle = "#facc15"; ctx.lineWidth = 1.5; ctx.beginPath();
+  ctx.moveTo(lx - 14, ly); ctx.lineTo(lx + 14, ly); ctx.moveTo(lx, ly - 14); ctx.lineTo(lx, ly + 14); ctx.stroke();
+  ctx.restore();
+  ctx.beginPath(); ctx.arc(lx, ly, R, 0, 7); ctx.strokeStyle = "#fff"; ctx.lineWidth = 2.5; ctx.stroke();
+}
+
+function sapXepGoc(ds) {
+  // xếp 4 điểm theo vòng quanh tâm, bắt đầu từ góc trên-trái (để đa giác không tự cắt)
+  const cx = ds.reduce((s, p) => s + p[0], 0) / 4, cy = ds.reduce((s, p) => s + p[1], 0) / 4;
+  const v = ds.slice().sort((a, b) => Math.atan2(a[1] - cy, a[0] - cx) - Math.atan2(b[1] - cy, b[0] - cx));
+  let dau = 0; v.forEach((p, i) => { if (p[0] + p[1] < v[dau][0] + v[dau][1]) dau = i; });
+  return v.slice(dau).concat(v.slice(0, dau));
+}
+
+function viTriChuot(e) { const r = ve.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
+ve.addEventListener("mousemove", e => { chuot = viTriChuot(e); veLai(); });
+ve.addEventListener("mouseleave", () => { chuot = null; veLai(); });
+ve.addEventListener("wheel", e => {
+  e.preventDefault();
+  const p = viTriChuot(e);
+  if (!tamPhong) tamPhong = p;
+  phong = Math.max(1, Math.min(6, phong * (e.deltaY < 0 ? 1.25 : 0.8)));
+  if (phong === 1) tamPhong = null;
+  veLai();
+}, { passive: false });
+ve.addEventListener("click", e => {
+  if (!anh) return;
+  const [x, y] = sangAnh(...viTriChuot(e));
+  const W = anh.naturalWidth, H = anh.naturalHeight;
+  if (x < -W * DEM || y < -H * DEM || x > W * (1 + DEM) || y > H * (1 + DEM)) return;
+  dangBam.push([x, y]);
+  if (dangBam.length === 4) {
+    const muc = phien.nhan[phien.mau[viTri]];
+    muc.to.push(sapXepGoc(dangBam).map(([u, v]) => [+(u / W).toFixed(5), +(v / H).toFixed(5)]));
+    muc.tt = "xong"; dangBam = []; luuPhien(); capNhatBen();
+  }
+  capNhatGoiY(); veLai();
+});
+
+/* ------------------------------------------------------------------ bảng bên phải */
+function capNhatGoiY() {
+  const muc = phien.nhan[phien.mau[viTri]] || { to: [] };
+  $("goi-y").textContent = dangBam.length
+    ? `Tờ ${muc.to.length + 1}: đã bấm ${dangBam.length}/4 góc.`
+    : (muc.to.length ? `Đã có ${muc.to.length} tờ. Còn tờ nào nhìn thấy trọn vẹn thì bấm tiếp 4 góc, không thì Enter.`
+                     : "Bấm lần lượt 4 góc của tờ thứ nhất (thứ tự nào cũng được).");
+}
+function capNhatBen() {
+  const ten = phien.mau[viTri], muc = phien.nhan[ten] || { to: [], tt: "chua" };
+  const xong = phien.mau.filter(t => phien.nhan[t] && phien.nhan[t].tt === "xong").length;
+  const bo = phien.mau.filter(t => phien.nhan[t] && phien.nhan[t].tt === "bo_qua").length;
+  $("so-xong").textContent = xong;
+  $("so-tong").textContent = `/ ${phien.mau.length} ảnh đã đánh` + (bo ? ` · ${bo} bỏ qua` : "");
+  $("thanh").style.width = (100 * (xong + bo) / phien.mau.length) + "%";
+  $("ten-anh").textContent = ten;
+  $("vi-tri").textContent = `ảnh ${viTri + 1}/${phien.mau.length}`;
+  const tt = $("tt-anh");
+  tt.className = "trang-thai " + (muc.tt === "xong" ? "tt-xong" : muc.tt === "bo_qua" ? "tt-bo" : "tt-chua");
+  tt.textContent = muc.tt === "xong" ? `đã đánh ${muc.to.length} tờ` : muc.tt === "bo_qua" ? "bỏ qua" : "chưa đánh";
+  $("ds-to").innerHTML = muc.to.map((_, k) =>
+    `<li><span style="color:${MAU[k % MAU.length]};font-weight:700">Tờ ${k + 1}</span><button data-xoa="${k}">Xóa</button></li>`).join("");
+  $("truoc").disabled = viTri === 0;
+  $("sau").textContent = viTri === phien.mau.length - 1 ? "Lưu (ảnh cuối)" : "Lưu, ảnh tiếp →";
+  capNhatGoiY();
+}
+$("ds-to").addEventListener("click", e => {
+  const k = e.target.getAttribute("data-xoa"); if (k === null) return;
+  const muc = phien.nhan[phien.mau[viTri]]; muc.to.splice(+k, 1);
+  if (!muc.to.length) muc.tt = "chua"; luuPhien(); capNhatBen(); veLai();
+});
+
+function sang(i) { if (dangBam.length && !confirm("Tờ đang bấm dở chưa đủ 4 góc sẽ bị bỏ. Chuyển ảnh?")) return; moAnh(i); }
+$("sau").addEventListener("click", () => {
+  const muc = phien.nhan[phien.mau[viTri]];
+  if (muc && muc.tt === "chua" && !muc.to.length && !confirm("Ảnh này chưa đánh tờ nào. Vẫn sang ảnh tiếp (ảnh để trống, không tính)?")) return;
+  if (viTri < phien.mau.length - 1) sang(viTri + 1); else alert("Đây là ảnh cuối. Bấm \"Tải tệp đáp án (JSON)\" để lưu.");
+});
+$("truoc").addEventListener("click", () => sang(viTri - 1));
+$("hoan-tac").addEventListener("click", () => {
+  if (dangBam.length) dangBam.pop();
+  else { const muc = phien.nhan[phien.mau[viTri]]; if (muc && muc.to.length) { muc.to.pop(); if (!muc.to.length) muc.tt = "chua"; luuPhien(); } }
+  capNhatBen(); veLai();
+});
+$("xoa-anh").addEventListener("click", () => {
+  const muc = phien.nhan[phien.mau[viTri]]; if (!muc) return;
+  muc.to = []; muc.tt = "chua"; dangBam = []; luuPhien(); capNhatBen(); veLai();
+});
+$("bo-qua").addEventListener("click", () => {
+  const muc = phien.nhan[phien.mau[viTri]]; if (!muc) return;
+  muc.to = []; muc.tt = "bo_qua"; dangBam = []; luuPhien(); capNhatBen();
+  if (viTri < phien.mau.length - 1) moAnh(viTri + 1); else veLai();
+});
+document.addEventListener("keydown", e => {
+  if ($("buoc-danh").classList.contains("an") || e.target.tagName === "INPUT") return;
+  if (e.key === "Enter") { e.preventDefault(); $("sau").click(); }
+  else if (e.key === "ArrowLeft") $("truoc").click();
+  else if (e.key === "ArrowRight") $("sau").click();
+  else if (e.key.toLowerCase() === "z" || e.key === "Backspace") { e.preventDefault(); $("hoan-tac").click(); }
+  else if (e.key.toLowerCase() === "b") $("bo-qua").click();
+});
+window.addEventListener("resize", () => { if (anh) { boTri(); veLai(); } });
+
+/* ------------------------------------------------------------------ xuất tệp đáp án (cùng định dạng dap_an_goc.json) */
+$("tai-json").addEventListener("click", () => {
+  const anhRa = {};
+  for (const ten of phien.mau) {
+    const m = phien.nhan[ten];
+    if (m && m.tt === "xong" && m.to.length && m.md5) anhRa[m.md5] = { ten, bo: phien.bo, to: m.to };
+  }
+  const n = Object.keys(anhRa).length;
+  if (!n) { alert("Chưa có ảnh nào được đánh."); return; }
+  const du = { mo_ta: "Đáp án 4 góc đánh độc lập bằng danh_dau_dap_an.html (tọa độ chuẩn hóa 0-1 theo ảnh đã xoay EXIF), khóa = md5 nội dung tệp ảnh",
+               nguong_iou: 0.9, anh: anhRa };
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(du)], { type: "application/json" }));
+  a.download = "dap_an_doc_lap.json"; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+});
+</script>
+</body>
+</html>

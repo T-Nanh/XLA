@@ -9,22 +9,32 @@ import numpy as np
 import streamlit as st
 from PIL import Image
 
-from ocr_engine import nhan_dien_van_ban, ve_khung_ocr
-from text_export import tao_file_docx, tao_file_txt
+from doc_chu_tesseract import nhan_dien_van_ban, ve_khung_ocr
+try:
+    from doc_chu_gemini import sua_loi_ocr_bang_vlm
+except ImportError:  # doc_chu_gemini.py bản cũ: app vẫn chạy, chỉ tắt phần soát lỗi bằng Gemini
+    sua_loi_ocr_bang_vlm = None
+from xuat_van_ban import tao_file_docx, tao_file_txt
+from nan_dong_chu import nan_thang_dong_chu
+from doi_chieu import danh_dau_tu_khac
 
-from corner_warp import (
+from tim_goc_giay import (
+    CANH_DAI_TOI_THIEU_KHI_NAN,
     chuan_hoa_4_goc_thu_cong,
     dem_goc_ngoai_bien,
     giai_ma_anh,
     ma_hoa_anh,
     nan_phoi_canh,
+    nan_phoi_canh_to_trang_phan_bi_che,
     phat_hien_4_goc,
+    phat_hien_nhieu_tai_lieu,
+    TaiLieuPhatHien,
     sap_xep_4_goc,
     thu_nho_anh_de_tim_goc,
     trich_xuat_bien_dong,
     ve_khung_4_goc,
 )
-from enhance import (
+from cai_thien_anh import (
     CauHinhCaiThien,
     cai_thien_chat_luong_tai_lieu,
 )
@@ -111,7 +121,7 @@ def _inject_modern_ui_css() -> None:
             flex-shrink: 0;
         }
         .sds-title {
-            font-size: 1.28rem;
+            font-size: 1.35rem !important;
             font-weight: 800;
             letter-spacing: -0.02em;
             color: var(--text-primary);
@@ -144,10 +154,10 @@ def _inject_modern_ui_css() -> None:
             border-bottom: 1px solid #f1f5f9;
         }
         .card-section-title {
-            font-size: 1.05rem;
-            font-weight: 1.5rem !important;
-            color: #0f172a;
-            letter-spacing: -0.015em;
+            font-size: 0.86rem;
+            font-weight: 700 !important;
+            color: #1e3a8a;
+            letter-spacing: 0.06em;
             margin: 0;
             line-height: 1.25;
         }
@@ -209,6 +219,33 @@ def _inject_modern_ui_css() -> None:
             transform: translateY(-1px);
             box-shadow: var(--shadow-hover) !important;
         }
+
+        /* Nút đang khóa (vd. "Chạy" sau khi đã chạy xong) không mang màu nút chính */
+        .stButton > button:disabled,
+        .stButton > button:disabled:hover,
+        .stButton > button[kind="primary"]:disabled,
+        .stButton > button[kind="primary"]:disabled:hover {
+            background: #e2e8f0 !important;
+            color: #64748b !important;
+            box-shadow: none !important;
+            border: 1px solid #e2e8f0 !important;
+            transform: none !important;
+        }
+
+        /* Hướng dẫn 3 bước khi chưa có ảnh */
+        .sds-steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 4px; }
+        .sds-step {
+            background: #ffffff; border: 1px solid var(--border-subtle); border-radius: 14px;
+            padding: 14px 16px; box-shadow: var(--shadow-card);
+        }
+        .sds-step b { display: block; font-size: 0.95rem; color: var(--text-primary); margin-bottom: 4px; }
+        .sds-step span { font-size: 0.84rem; color: var(--text-secondary); line-height: 1.45; }
+        .sds-step i {
+            font-style: normal; display: inline-flex; width: 26px; height: 26px; border-radius: 50%;
+            background: #dbeafe; color: #1d4ed8; font-weight: 700; align-items: center; justify-content: center;
+            margin-bottom: 8px; font-size: 0.85rem;
+        }
+        @media (max-width: 800px) { .sds-steps { grid-template-columns: 1fr; } }
 
         /* Nút Primary */
         .stButton > button[kind="primary"],
@@ -760,6 +797,156 @@ _CORNER_EDITOR = st.components.v2.component(
     js=_EDITOR_JS,
 )
 
+ENGINE_TESS = "Tesseract"
+
+
+def _chay_nhan_dien(anh_ocr, anh_mau, engine=ENGINE_TESS):
+    """Đọc chữ bằng Tesseract. Trả danh sách mục {'text', 'box', ...} theo từng dòng."""
+    return nhan_dien_van_ban(anh_ocr)
+
+
+def _van_ban_tu_ket_qua(ket_qua: list[dict]) -> str:
+    """Văn bản để sửa/xuất tệp."""
+    return "\n".join(muc["text"] for muc in ket_qua)
+
+
+def _khu_sua_bang_gemini(anh_ocr: np.ndarray, anh_mau: np.ndarray | None, ket_qua: list[dict],
+                         khoa_van_ban: str, khoa: str) -> None:
+    """Bước tùy chọn sau khi đã duyệt văn bản Tesseract: nhờ Gemini soát lỗi theo ảnh, duyệt từng chỗ rồi áp dụng.
+
+    Gemini soát đúng nội dung đang có trong ô văn bản (đã duyệt/sửa tay), không phải bản Tesseract thô.
+    """
+    import html as _html
+
+    import pandas as pd
+
+    sua_key, loi_key, nguon_key = f"{khoa}_kq", f"{khoa}_loi", f"{khoa}_nguon"
+    st.markdown("<div style='height: 6px;'></div>", unsafe_allow_html=True)
+    with st.expander("✨ Soát lỗi bằng Gemini (tùy chọn, sau khi đã duyệt văn bản)",
+                     expanded=sua_key in st.session_state):
+        st.caption(
+            "Gemini nhìn ảnh và soát từng dòng trong ô văn bản phía trên; bạn duyệt từng chỗ sửa rồi mới áp dụng. "
+            "Chỉ khi bấm nút, ảnh mới được gửi lên Google Gemini (cần GEMINI_API_KEY)."
+        )
+        if sua_loi_ocr_bang_vlm is None:
+            st.warning("File doc_chu_gemini.py đang là bản cũ (thiếu hàm sua_loi_ocr_bang_vlm). "
+                       "Chép đè doc_chu_gemini.py mới vào thư mục dự án rồi chạy lại app.")
+            return
+        if st.button("Nhờ Gemini soát lỗi" if sua_key not in st.session_state else "Soát lại bằng Gemini",
+                     key=f"{khoa}_nut"):
+            cac_dong_goc = st.session_state.get(khoa_van_ban, "").splitlines()
+            try:
+                with st.spinner("Gemini đang soát từng dòng..."):
+                    st.session_state[sua_key] = sua_loi_ocr_bang_vlm(
+                        anh_mau if anh_mau is not None else anh_ocr, cac_dong_goc
+                    )
+                st.session_state[nguon_key] = cac_dong_goc
+                st.session_state.pop(loi_key, None)
+            except Exception as loi:  # noqa: BLE001
+                st.session_state[loi_key] = str(loi)
+        if loi_key in st.session_state:
+            st.error("Chưa gọi được Gemini: " + st.session_state[loi_key])
+        cac_dong = st.session_state.get(sua_key)
+        nguon = st.session_state.get(nguon_key, [])
+        if not cac_dong:
+            return
+        if nguon != st.session_state.get(khoa_van_ban, "").splitlines():
+            st.caption("Ô văn bản đã đổi sau lần soát này. Bấm \"Soát lại bằng Gemini\" để soát bản mới.")
+
+        # khung chữ chỉ dùng được khi số dòng vẫn khớp với kết quả Tesseract
+        khung = [m.get("box") for m in ket_qua] if len(ket_qua) == len(nguon) else [None] * len(nguon)
+        hang = []
+        for ma, sua in cac_dong:
+            if ma.endswith("+"):
+                hang.append((ma, "", sua, None))
+            else:
+                i = int(ma) - 1
+                hang.append((ma, nguon[i], sua, khung[i]))
+        thay_doi = [h for h in hang if h[1].strip() != h[2].strip()]
+        so_them = sum(1 for h in thay_doi if h[0].endswith("+"))
+        so_bo = sum(1 for h in thay_doi if not h[0].endswith("+") and not h[2].strip())
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Dòng được sửa", f"{len(thay_doi) - so_them - so_bo} / {len(nguon)}")
+        c2.metric("Dòng bị sót", so_them)
+        c3.metric("Dòng rác bị bỏ", so_bo)
+        if not thay_doi:
+            st.success("Gemini không thấy lỗi nào.")
+            return
+
+        if any(h[3] is not None for h in thay_doi):
+            ve = anh_ocr.copy() if anh_ocr.ndim == 3 else cv2.cvtColor(anh_ocr, cv2.COLOR_GRAY2BGR)
+            for ma, _, _, hop in thay_doi:
+                if hop is None:
+                    continue
+                q = np.asarray(hop, dtype=np.int32).reshape(-1, 1, 2)
+                cv2.polylines(ve, [q], True, (40, 40, 220), 2, cv2.LINE_AA)
+                x0, y0 = q.reshape(-1, 2).min(axis=0)
+                cv2.putText(ve, ma, (int(x0), max(16, int(y0) - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+                            (40, 40, 220), 2, cv2.LINE_AA)
+            st.image(_chuyen_sang_rgb(ve), caption="Khung đỏ = dòng Gemini đề nghị sửa (số = số dòng)",
+                     width="stretch")
+
+        def _to_mau(tu: list[tuple[str, bool]]) -> str:
+            return " ".join(
+                f'<span style="color:#B91C1C;text-decoration:underline;font-weight:600">{_html.escape(w)}</span>'
+                if khac else _html.escape(w) for w, khac in tu
+            )
+
+        dong_html = []
+        for ma, cu, moi, _ in thay_doi:
+            tu_c, tu_m = danh_dau_tu_khac(cu, moi)
+            dong_html.append(
+                f"<tr><td style='padding:4px 8px;color:#64748b'>{_html.escape(ma)}</td>"
+                f"<td style='padding:4px 8px'>{_to_mau(tu_c) or '<i style=color:#94a3b8>(không có)</i>'}</td>"
+                f"<td style='padding:4px 8px'>{_to_mau(tu_m) or '<i style=color:#94a3b8>(bỏ dòng)</i>'}</td></tr>"
+            )
+        st.html(
+            "<table style='width:100%;border-collapse:collapse;font-size:14px'>"
+            "<tr style='background:#f1f5f9'><th style='text-align:left;padding:4px 8px'>#</th>"
+            "<th style='text-align:left;padding:4px 8px'>Đang có</th>"
+            "<th style='text-align:left;padding:4px 8px'>Gemini sửa thành</th></tr>"
+            + "".join(dong_html) + "</table>"
+        )
+
+        st.markdown("**Chọn chỗ sửa muốn nhận** (có thể sửa tiếp chữ ở cột Gemini)")
+        bang = st.data_editor(
+            pd.DataFrame({
+                "#": [h[0] for h in thay_doi],
+                "Đang có": [h[1] for h in thay_doi],
+                "Gemini sửa": [h[2] for h in thay_doi],
+                "Nhận": [True] * len(thay_doi),
+            }),
+            key=f"{khoa}_bang",
+            hide_index=True,
+            width="stretch",
+            disabled=["#", "Đang có"],
+            column_config={"Nhận": st.column_config.CheckboxColumn("Nhận", width="small")},
+        )
+
+        def _ap_dung(bang_chon: "pd.DataFrame") -> None:
+            chon = {str(r["#"]): (bool(r["Nhận"]), str(r["Gemini sửa"] or "")) for _, r in bang_chon.iterrows()}
+            ra = []
+            for ma, cu, _, _ in hang:
+                if ma not in chon:
+                    ra.append(cu)
+                    continue
+                nhan, moi = chon[ma]
+                if nhan:
+                    if moi.strip():
+                        ra.append(moi)  # chuỗi rỗng = nhận đề nghị bỏ dòng rác
+                elif not ma.endswith("+"):
+                    ra.append(cu)
+            st.session_state[khoa_van_ban] = "\n".join(ra)
+            for k in (sua_key, nguon_key):
+                st.session_state.pop(k, None)
+            st.session_state[f"{khoa}_da_ap"] = True
+
+        st.button("✅ Áp dụng các chỗ đã chọn vào văn bản", type="primary", key=f"{khoa}_ap",
+                  on_click=_ap_dung, args=(bang,))
+    if st.session_state.pop(f"{khoa}_da_ap", False):
+        st.success("Đã cập nhật ô văn bản phía trên.")
+
+
 _OCR_REGION_HTML = """
 <div class="ocr-select-wrap">
   <div class="ocr-select-help">Kéo chuột trên ảnh để khoanh một vùng văn bản.</div>
@@ -1018,6 +1205,459 @@ def _chay_cai_thien_anh(
     return cai_thien_chat_luong_tai_lieu(anh_bgr, cau_hinh)
 
 
+CHE_DO_MAP = {
+    "Scan (nền trắng, chữ đen)": "scan",
+    "Màu (khử bóng)": "mau",
+    "Xám (CLAHE)": "xam",
+    "Đen trắng (Nhị phân)": "den_trang",
+}
+
+
+@st.cache_data(show_spinner=False, max_entries=32)
+def _nan_dong_chu_cache(anh: np.ndarray, tu_xoay_chieu: bool = True) -> tuple[np.ndarray, str]:
+    """Nắn thẳng dòng chữ (đúng chiều đọc, giấy cong, nghiêng nhẹ) và mô tả ngắn kết quả."""
+    kq = nan_thang_dong_chu(anh, tu_xoay_chieu=tu_xoay_chieu)
+    if not kq.da_nan:
+        return anh, f"không nắn dòng chữ: {kq.ly_do}"
+    mo_ta = []
+    if kq.xoay_chieu:
+        mo_ta.append(f"tự xoay {kq.xoay_chieu}° cho đúng chiều chữ")
+    if kq.goc_xoay_do:
+        mo_ta.append(f"xoay {kq.goc_xoay_do:+.1f}°")
+    if kq.ly_do:
+        mo_ta.append(kq.ly_do)
+    else:
+        mo_ta.append(f"nắn cong theo {kq.so_dong} dòng chữ")
+    return kq.anh, "đã " + ", ".join(mo_ta)
+
+
+def _xoay_anh(anh: np.ndarray, goc_xoay: int) -> np.ndarray:
+    if goc_xoay == 90:
+        return cv2.rotate(anh, cv2.ROTATE_90_CLOCKWISE)
+    if goc_xoay == 180:
+        return cv2.rotate(anh, cv2.ROTATE_180)
+    if goc_xoay == 270:
+        return cv2.rotate(anh, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    return anh
+
+
+def _ten_tai_lieu(doc_id: str) -> str:
+    return "Toàn ảnh (1 tài liệu)" if doc_id == "full" else f"Tài liệu {int(doc_id[1:]) + 1}"
+
+
+def _chuyen_tai_lieu(moi: str, goc_tu_dong: dict[str, list]) -> None:
+    """Lưu góc/cờ chỉnh tay của tài liệu đang chọn, rồi nạp của tài liệu mới vào trình chỉnh 4 góc."""
+    if moi not in goc_tu_dong:
+        return  # lựa chọn không còn hợp lệ (vd. ảnh vừa đổi): giữ nguyên tài liệu đang chọn
+    cu = st.session_state.get("active_doc")
+    goc_theo_tl = st.session_state.setdefault("corners_by_doc", {})
+    da_sua_theo_tl = st.session_state.setdefault("edited_by_doc", {})
+    if cu is not None and "manual_corners" in st.session_state:
+        goc_theo_tl[cu] = st.session_state["manual_corners"]
+        da_sua_theo_tl[cu] = st.session_state.get("user_edited_corners", False)
+    st.session_state["manual_corners"] = [list(p) for p in goc_theo_tl.get(moi, goc_tu_dong[moi])]
+    st.session_state["user_edited_corners"] = da_sua_theo_tl.get(moi, False)
+    st.session_state["active_doc"] = moi
+    st.session_state["editor_reset_gen"] = st.session_state.get("editor_reset_gen", 0) + 1
+
+
+def _thong_tin_tai_lieu(doc_id: str, ds_tai_lieu: list):
+    return None if doc_id == "full" else ds_tai_lieu[int(doc_id[1:])]
+
+
+def _chi_quet(doc_id: str, ds_tai_lieu: list) -> bool:
+    """Tờ chồng lên / bị chồng bởi tờ khác: chỉ nắn phẳng như scan, không đọc chữ."""
+    t = _thong_tin_tai_lieu(doc_id, ds_tai_lieu)
+    return bool(t is not None and t.chong_tai_lieu_khac)
+
+
+def _them_tai_lieu_tay(multi_key: str, anh_bgr: np.ndarray, goc_tu_dong: dict) -> None:
+    """Thêm một tài liệu do người dùng tự đặt khung (khung gợi ý giữa ảnh), rồi chọn luôn nó để kéo góc."""
+    cao, rong = anh_bgr.shape[:2]
+    ds = list(st.session_state.get(multi_key, []))
+    lech = 0.04 * (len(ds) % 4)  # các khung thêm liên tiếp không nằm chồng khít lên nhau
+    goc = [[rong * (0.3 + lech), cao * (0.25 + lech)], [rong * (0.7 + lech), cao * (0.25 + lech)],
+           [rong * (0.7 + lech), cao * (0.75 + lech)], [rong * (0.3 + lech), cao * (0.75 + lech)]]
+    ds.append(TaiLieuPhatHien(bon_goc=goc, ti_le_dien_tich=0.16, do_bam_canh=0.0, do_phu_giay=0.0,
+                              do_tin_cay=0.0, them_tay=True))
+    st.session_state[multi_key] = ds
+    moi = f"d{len(ds) - 1}"
+    goc_tu_dong[moi] = [list(p) for p in goc]
+    _chuyen_tai_lieu(moi, goc_tu_dong)
+    st.session_state["corners_by_doc"][moi] = [list(p) for p in goc]
+
+
+def _bo_tai_lieu(multi_key: str, doc_id: str, file_hash: str, goc_tu_dong: dict) -> None:
+    """Bỏ một tài liệu nhận nhầm; dời mã các tài liệu sau nó (góc đã chỉnh và hướng xoay đi theo)."""
+    ds = list(st.session_state.get(multi_key, []))
+    bo = int(doc_id[1:])
+    if not 0 <= bo < len(ds):
+        return
+    # lưu góc đang chỉnh của tài liệu đang chọn trước khi đổi mã
+    goc_theo_tl = st.session_state.setdefault("corners_by_doc", {})
+    da_sua = st.session_state.setdefault("edited_by_doc", {})
+    del ds[bo]
+    for i in range(bo, len(ds) + 1):
+        cu, moi = f"d{i + 1}", f"d{i}"
+        for bang in (goc_theo_tl, da_sua):
+            if cu in bang:
+                bang[moi] = bang.pop(cu)
+            else:
+                bang.pop(moi, None)
+        k_cu, k_moi = f"rotation_angle_{file_hash}_{cu}", f"rotation_angle_{file_hash}_{moi}"
+        st.session_state[k_moi] = st.session_state.pop(k_cu, 0)
+    st.session_state[multi_key] = ds
+    st.session_state["active_doc"] = None  # lần chạy sau chọn lại tài liệu đầu tiên
+
+
+def _goc_cua_tai_lieu(doc_id: str, goc_tu_dong: dict[str, list]) -> list:
+    if doc_id == st.session_state.get("active_doc"):
+        return st.session_state["manual_corners"]
+    return st.session_state.get("corners_by_doc", {}).get(doc_id, goc_tu_dong[doc_id])
+
+
+def _ve_tong_quan_tai_lieu(anh_bgr: np.ndarray, ds_tai_lieu: list, goc_tu_dong: dict, doc_dang_chon: str) -> np.ndarray:
+    """Ảnh thu nhỏ có khung từng tài liệu (theo góc hiện tại, kể cả góc đã chỉnh tay), tờ đang chọn tô đậm."""
+    ti_le = 900.0 / max(anh_bgr.shape[:2])
+    nho = cv2.resize(anh_bgr, None, fx=ti_le, fy=ti_le, interpolation=cv2.INTER_AREA)
+    lop = nho.copy()
+    for idx in range(len(ds_tai_lieu)):
+        doc_id = f"d{idx}"
+        q = np.round(np.asarray(_goc_cua_tai_lieu(doc_id, goc_tu_dong), dtype=np.float64) * ti_le).astype(np.int32)
+        dang_chon = doc_id == doc_dang_chon
+        mau = (40, 170, 40) if dang_chon else (235, 120, 30)
+        if dang_chon:
+            cv2.fillPoly(lop, [q], mau)
+        cv2.polylines(nho, [q.reshape(-1, 1, 2)], True, mau, 5 if dang_chon else 3, cv2.LINE_AA)
+        tam = tuple(int(v) for v in q.mean(axis=0))
+        cv2.putText(nho, str(idx + 1), tam, cv2.FONT_HERSHEY_SIMPLEX, 1.6, (255, 255, 255), 9, cv2.LINE_AA)
+        cv2.putText(nho, str(idx + 1), tam, cv2.FONT_HERSHEY_SIMPLEX, 1.6, mau, 4, cv2.LINE_AA)
+    return cv2.addWeighted(lop, 0.18, nho, 0.82, 0)
+
+
+def _xu_ly_tat_ca_tai_lieu(
+    anh_bgr: np.ndarray,
+    ds_id: list[str],
+    goc_tu_dong: dict,
+    file_hash: str,
+    tham_so_cai_thien: dict,
+    mau_nen_bu: tuple,
+    tu_dong_sap_xep: bool,
+    ds_tai_lieu: list | None = None,
+    to_trang_bi_che: bool = True,
+    nan_dong: bool = True,
+) -> list[tuple[str, np.ndarray | None, np.ndarray | None, str | None]]:
+    """(doc_id, ảnh đã nắn+xoay, ảnh đã cải thiện, lỗi) cho từng tài liệu, theo góc và hướng xoay riêng của từng tờ."""
+    cao, rong = anh_bgr.shape[:2]
+    ket_qua = []
+    for doc_id in ds_id:
+        try:
+            goc = chuan_hoa_4_goc_thu_cong(
+                _goc_cua_tai_lieu(doc_id, goc_tu_dong), chieu_rong=rong, chieu_cao=cao,
+                tu_dong_sap_xep=tu_dong_sap_xep, cho_phep_ngoai_bien=True,
+            )
+            phang = nan_phoi_canh(anh_bgr, goc, tu_dong_sap_xep=False, cho_phep_ngoai_bien=True, mau_nen=mau_nen_bu,
+                                  canh_dai_toi_thieu=CANH_DAI_TOI_THIEU_KHI_NAN)
+            t = _thong_tin_tai_lieu(doc_id, ds_tai_lieu or [])
+            if to_trang_bi_che and t is not None and t.vung_thay:
+                phang = nan_phoi_canh_to_trang_phan_bi_che(phang, goc, t.vung_thay, mau_nen=mau_nen_bu)
+            phang = _xoay_anh(phang, int(st.session_state.get(f"rotation_angle_{file_hash}_{doc_id}", 0)))
+            if nan_dong:
+                # tự xoay đúng chiều chữ chỉ khi người dùng chưa tự xoay tờ này
+                tu_xoay = int(st.session_state.get(f"rotation_angle_{file_hash}_{doc_id}", 0)) == 0
+                phang, _ = _nan_dong_chu_cache(phang, tu_xoay)
+            ket_qua.append((doc_id, phang, _chay_cai_thien_anh(phang, **tham_so_cai_thien), None))
+        except ValueError as loi:
+            ket_qua.append((doc_id, None, None, str(loi)))
+    return ket_qua
+
+
+def _pdf_nhieu_trang(cac_anh: list[np.ndarray]) -> bytes:
+    trang = [
+        Image.fromarray(a).convert("RGB") if a.ndim == 2 else Image.fromarray(cv2.cvtColor(a, cv2.COLOR_BGR2RGB))
+        for a in cac_anh
+    ]
+    bo_dem = io.BytesIO()
+    trang[0].save(bo_dem, format="PDF", resolution=150, save_all=True, append_images=trang[1:])
+    return bo_dem.getvalue()
+
+
+def _giao_dien_hang_loat() -> None:
+    """Chế độ hàng loạt: tải nhiều ảnh (hoặc cả thư mục), tách và làm sạch từng tờ, xem bảng ảnh gốc | kết quả,
+    tải về Excel (cột ảnh gốc, cột ảnh kết quả) và ZIP (từng tờ đủ độ phân giải)."""
+    import hashlib
+
+    import hang_loat
+
+    with st.container(border=True):
+        c1, c2 = st.columns([3.4, 1.15], vertical_alignment="center")
+        with c1:
+            st.markdown("**Chạy hàng loạt nhiều ảnh**")
+        with c2:
+            with st.popover("⚙️ Tùy chọn", width="stretch"):
+                kieu = st.radio(
+                    "Kiểu ảnh kết quả",
+                    ["Scan (nền trắng, chữ đen)", "Màu (khử bóng)", "Xám (CLAHE)", "Đen trắng (Nhị phân)",
+                     "Chỉ nắn phẳng (giữ ảnh gốc)"],
+                    key="hl_kieu",
+                )
+                tim_nhieu = st.toggle("Tự động tìm nhiều tài liệu trong một ảnh", value=True, key="hl_nhieu")
+                to_trang = st.toggle("Tô trắng phần tờ bị tờ khác che", value=True, key="hl_to_trang")
+                nan_dong = st.toggle("Tự xoay đúng chiều & nắn thẳng dòng chữ", value=True, key="hl_nan")
+                net_excel = st.radio(
+                    "Độ nét ảnh trong Excel",
+                    ["Nét (phóng to đọc được chữ)", "Rất nét (tệp nặng)", "Nhẹ (tệp nhỏ, chữ mờ)"],
+                    key="hl_net",
+                    help="Ô trong bảng vẫn cùng cỡ; chỉ khác độ phân giải ảnh được lưu bên trong. "
+                         "ZIP luôn chứa từng tờ ở độ phân giải đầy đủ.",
+                )
+                tep_dap_an = st.file_uploader(
+                    "Tệp đáp án 4 góc (JSON, không bắt buộc)", type=["json"], key="hl_dap_an",
+                    help="Luôn có sẵn đáp án cho 3 bộ ảnh (Nhiều tài liệu chung khung hình, Ảnh đủ góc, Ảnh thiếu góc). "
+                         "Nạp thêm tệp đáp án bạn đã tải về từ lần trước để chấm tự động cả ảnh mới. "
+                         "Ảnh không có đáp án thì bạn tự duyệt Đúng/Sai trên app.",
+                )
+        ca_thu_muc = st.toggle(
+            "Chọn cả thư mục", value=True, key="hl_thu_muc",
+            help="Bật: chọn một thư mục, app lấy mọi ảnh trong đó. Tắt: chọn nhiều ảnh lẻ.",
+        )
+        tep = st.file_uploader(
+            "Chọn thư mục ảnh" if ca_thu_muc else "Chọn nhiều ảnh",
+            type=["jpg", "jpeg", "png", "webp", "heic", "heif"],
+            accept_multiple_files="directory" if ca_thu_muc else True,
+            max_upload_size=20,
+            key=f"hl_tep_{'dir' if ca_thu_muc else 'files'}",
+        )
+    if not tep:
+        st.info("Chọn một thư mục (hoặc nhiều ảnh) rồi bấm **Chạy**. Kết quả: bảng ảnh gốc | ảnh đã tách, "
+                "tải về được dạng Excel và ZIP.")
+        return
+
+    tep = sorted(tep, key=lambda f: f.name)
+    che_do = {"Scan (nền trắng, chữ đen)": "scan", "Màu (khử bóng)": "mau", "Xám (CLAHE)": "xam",
+              "Đen trắng (Nhị phân)": "den_trang"}.get(kieu, "goc")
+    cao_luu = {"Rất nét (tệp nặng)": 2000, "Nhẹ (tệp nhỏ, chữ mờ)": 520}.get(net_excel, 1400)
+    raw_dap_an = tep_dap_an.getvalue() if tep_dap_an is not None else None
+    dap_an = hang_loat.DapAn.nap(raw_dap_an)
+    if raw_dap_an is not None and dap_an is None:
+        st.error("Không đọc được tệp đáp án (cần JSON đúng định dạng dap_an_goc.json); sẽ chạy mà không chấm điểm.")
+    chu_ky = hashlib.md5(
+        ("|".join(f"{f.name}:{f.size}" for f in tep) + f"|{che_do}|{tim_nhieu}|{to_trang}|{nan_dong}|{cao_luu}"
+         + f"|{hashlib.md5(raw_dap_an).hexdigest() if raw_dap_an else 'mac_dinh'}").encode()
+    ).hexdigest()
+    da_chay = st.session_state.get("hl_ket_qua")
+    co_san = da_chay is not None and da_chay[0] == chu_ky
+
+    col_a, col_b = st.columns([1, 3], vertical_alignment="center")
+    bam = col_a.button(f"✓ Đã chạy {len(tep)} ảnh" if co_san else f"▶️ Chạy {len(tep)} ảnh", type="primary",
+                       width="stretch", disabled=co_san, key="hl_nut_chay")
+    col_b.caption("Đã chạy xong với đúng các ảnh và tùy chọn này." if co_san
+                  else "Mỗi ảnh mất vài giây; ảnh nền gỗ có thể lâu hơn.")
+    if bam and not co_san:
+        ds = []
+        tien_do = st.progress(0.0, text="Bắt đầu...")
+        for k, f in enumerate(tep, start=1):
+            tien_do.progress((k - 1) / len(tep), text=f"Đang xử lý {k}/{len(tep)}: {f.name}")
+            raw = f.getvalue()
+            anh = hang_loat.doc_anh_tu_bytes(raw)
+            kq = (hang_loat.xu_ly_mot_anh(anh, f.name, che_do, tim_nhieu, to_trang, nan_dong) if anh is not None
+                  else hang_loat.KetQuaAnh(f.name, loi="không đọc được ảnh"))
+            kq.md5 = hashlib.md5(raw).hexdigest()
+            muc = dap_an.tim(raw, f.name) if dap_an is not None else None
+            if muc is not None:
+                kq.danh_gia = hang_loat.cham_mot_anh(kq, muc, dap_an.nguong)
+                hang_loat.ve_dap_an(kq, muc)
+            ds.append(kq)
+        tien_do.progress(1.0, text="Đang tạo tệp Excel và ZIP...")
+        excel = hang_loat.tao_excel(ds, cao_luu_px=cao_luu)
+        nen = hang_loat.tao_zip(ds, excel)
+        tien_do.empty()
+        st.session_state["hl_ket_qua"] = (chu_ky, ds, excel, nen)
+        st.rerun()  # vẽ lại trang: nút Chạy chuyển sang trạng thái đã chạy, kết quả hiện ngay bên dưới
+    if not co_san:
+        return
+
+    _, ds, excel, nen = st.session_state["hl_ket_qua"]
+    # ảnh không có đáp án: người dùng tự duyệt Đúng/Sai ngay trên app (lưu trong session_state)
+    # (lưu riêng ngoài trạng thái widget, vì widget bị ẩn khi lọc sẽ mất trạng thái của nó)
+    tien_to = f"hl_dy_{chu_ky[:10]}_"
+    DUNG, SAI = "✅ Đúng", "❌ Sai"
+    duyet: dict = st.session_state.setdefault("hl_duyet", {}).setdefault(chu_ky, {})
+    for i, kq in enumerate(ds, start=1):
+        if kq.danh_gia is None:
+            v = duyet.get(i)
+            kq.duyet = True if v == DUNG else False if v == SAI else None
+    can_duyet = [i for i, kq in enumerate(ds, start=1) if kq.danh_gia is None and not kq.loi]
+
+    def _ghi_duyet(i: int) -> None:
+        duyet[i] = st.session_state.get(f"{tien_to}{i}")
+
+    def _danh_dau_dung_het() -> None:
+        for i in can_duyet:
+            if duyet.get(i) is None:
+                duyet[i] = DUNG
+            st.session_state.pop(f"{tien_to}{i}", None)
+
+    def _bo_duyet_het() -> None:
+        for i in can_duyet:
+            duyet[i] = None
+            st.session_state.pop(f"{tien_to}{i}", None)
+
+    tk = hang_loat.tong_ket(ds)
+    st.html(_html_tong_ket_hang_loat(tk, hang_loat.NGUONG_IOU_DUNG))
+    if can_duyet:
+        b1, b2, _ = st.columns([1.3, 1, 1.7])
+        b1.button("✅ Đánh dấu Đúng cho mọi ảnh chưa duyệt", on_click=_danh_dau_dung_het, width="stretch",
+                  key="hl_dung_het", help="Rồi chỉ cần chuyển những ảnh sai sang ❌.")
+        b2.button("↺ Bỏ duyệt hết", on_click=_bo_duyet_het, width="stretch", key="hl_bo_duyet")
+
+    tong_to = sum(len(k.cac_to) for k in ds)
+    so_loi = sum(1 for k in ds if k.loi)
+    can_xem = [k.ten for k in ds if not k.loi and k.tu_dong_tim_thay == 0]
+    if so_loi:
+        st.error(f"{so_loi} ảnh không xử lý được (xem dòng báo lỗi đỏ bên dưới).")
+    if can_xem:
+        st.warning("Không tự tìm thấy tờ nào (đã dùng khung một tài liệu), nên kiểm tra: " + ", ".join(can_xem))
+
+    # Excel/ZIP tạo lúc bấm tải để có luôn phần bạn vừa duyệt
+    with st.container(border=True):
+        st.markdown(f"**Tải kết quả** · {len(ds)} ảnh → {tong_to} tờ")
+        d1, d2, d3 = st.columns(3)
+        d1.download_button("⬇️ Excel (kèm đánh giá)", lambda: hang_loat.tao_excel(ds, cao_luu_px=cao_luu),
+                           file_name="ket_qua_hang_loat.xlsx", on_click="ignore", type="primary",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                           width="stretch")
+        d2.download_button("⬇️ ZIP (từng tờ, đủ độ phân giải)",
+                           lambda: hang_loat.tao_zip(ds, hang_loat.tao_excel(ds, cao_luu_px=cao_luu)),
+                           file_name="ket_qua_hang_loat.zip", mime="application/zip", on_click="ignore",
+                           width="stretch")
+        d3.download_button("⬇️ Tệp đáp án (JSON)", lambda: hang_loat.xuat_dap_an(ds, dap_an),
+                           file_name="dap_an_goc.json", mime="application/json", on_click="ignore",
+                           width="stretch",
+                           help="Đáp án đang dùng + các ảnh bạn duyệt ĐÚNG (lấy khung app làm đáp án). Lần sau nạp "
+                                "tệp này trong ⚙️ Tùy chọn (hoặc thay dap_an_goc.json) thì các ảnh đó được chấm tự động.")
+
+    def _ket_luan(kq) -> bool | None:
+        return kq.danh_gia.dung if kq.danh_gia is not None else kq.duyet
+
+    so_theo_loc = {
+        "Tất cả": len(ds),
+        "Ảnh SAI": sum(1 for k in ds if _ket_luan(k) is False),
+        "Ảnh ĐÚNG": sum(1 for k in ds if _ket_luan(k) is True),
+        "Chưa duyệt": sum(1 for k in ds if _ket_luan(k) is None),
+    }
+    nhan_loc = {k: f"{k} ({v})" for k, v in so_theo_loc.items()}
+    loc_nhan = st.segmented_control("Lọc ảnh", list(nhan_loc.values()), default=nhan_loc["Tất cả"],
+                                    key=f"hl_loc_{chu_ky[:10]}")
+    loc = next((k for k, v in nhan_loc.items() if v == loc_nhan), "Tất cả")
+
+    CAO_HIEN_THI = 340  # px: mọi dòng cùng chiều cao, dễ lướt qua nhiều ảnh
+    for i, kq in enumerate(ds, start=1):
+        ket_luan = _ket_luan(kq)
+        if loc == "Ảnh SAI" and ket_luan is not False:
+            continue
+        if loc == "Ảnh ĐÚNG" and ket_luan is not True:
+            continue
+        if loc == "Chưa duyệt" and ket_luan is not None:
+            continue
+        dg = kq.danh_gia
+        with st.container(border=True):
+            c_ten, c_dg = st.columns([1.6, 1], vertical_alignment="center")
+            with c_ten:
+                so_to = f" · {len(kq.cac_to)} tờ" if kq.cac_to else ""
+                ten = "".join("\\" + c if c in "\\`*_[]#<>|~$" else c for c in kq.ten)
+                st.markdown(f"**{i}. {ten}**{so_to}")
+            with c_dg:
+                if dg is not None:
+                    nhan = ":green-badge[✅ ĐÚNG]" if dg.dung else ":red-badge[❌ SAI]"
+                    st.markdown(f"{nhan} IoU **{dg.iou_thap_nhat:.3f}** · {dg.so_to_app}/{dg.so_to_dap_an} tờ "
+                                f"· {dg.ly_do}")
+                elif not kq.loi:
+                    st.segmented_control(
+                        "Bạn duyệt: khung các tờ đúng chưa?", [DUNG, SAI], key=f"{tien_to}{i}",
+                        default=duyet.get(i), on_change=_ghi_duyet, args=(i,), label_visibility="collapsed",
+                    )
+            if kq.loi:
+                st.error(kq.loi)
+                continue
+            c_goc, c_kq = st.columns([1, 2.2], vertical_alignment="top")
+            with c_goc:
+                if kq.anh_khung is not None:
+                    h, w = kq.anh_khung.shape[:2]
+                    st.image(_chuyen_sang_rgb(kq.anh_khung), width=max(80, min(380, int(CAO_HIEN_THI * w / h))),
+                             caption="Ảnh gốc" + (" · xanh lá mảnh = đáp án" if dg is not None else ""))
+            with c_kq:
+                if kq.cac_to:
+                    dai = hang_loat.ghep_ngang([t.anh for t in kq.cac_to], cao=900, khe=24)
+                    ghi_chu = "; ".join(f"Tờ {j + 1}: {t.ghi_chu}" for j, t in enumerate(kq.cac_to) if t.ghi_chu)
+                    rong = max(80, min(860, int(CAO_HIEN_THI * dai.shape[1] / dai.shape[0])))
+                    st.image(_chuyen_sang_rgb(dai), width=rong,
+                             caption="Các tờ tách ra" + (f" · {ghi_chu}" if ghi_chu else ""))
+
+
+def _html_tong_ket_hang_loat(tk: dict, nguong_iou: float) -> str:
+    """Khối tổng kết to, dễ đọc ở đầu kết quả hàng loạt: tỉ lệ đúng, thanh tiến độ, chia theo bộ ảnh."""
+    import html as _html
+
+    g = tk["gop"]
+    if not g["so_anh"]:
+        return (
+            "<div class='sds-hero'><div class='sds-hero-empty'><b>Chưa có ảnh nào được chấm.</b> Các ảnh này không "
+            "có trong tệp đáp án: hãy tự duyệt <b>✅ Đúng / ❌ Sai</b> ở từng ảnh bên dưới (nhanh nhất là bấm "
+            "<i>Đánh dấu Đúng cho mọi ảnh chưa duyệt</i> rồi chỉ sửa ảnh sai). Tỉ lệ đúng sẽ hiện ở đây.</div></div>"
+            + _CSS_HERO
+        )
+    tl = g["ti_le"]
+    mau = "#16a34a" if tl >= 90 else "#d97706" if tl >= 70 else "#dc2626"
+    phan = []
+    if tk["so_anh"]:
+        phan.append(f"Chấm tự động theo đáp án: <b>{tk['so_dung']}/{tk['so_anh']}</b> "
+                    f"(IoU trung bình {tk['iou_tb']:.3f})")
+    if tk["duyet"]["so_anh"]:
+        phan.append(f"Bạn tự duyệt: <b>{tk['duyet']['so_dung']}/{tk['duyet']['so_anh']}</b>")
+    if tk["chua_cham"]:
+        phan.append(f"Chưa có đáp án / chưa duyệt: <b>{tk['chua_cham']}</b> ảnh (không tính)")
+    chip = "".join(
+        f"<span class='sds-chip'>{_html.escape(b)} <b>{v['so_dung']}/{v['so_anh']}</b> · {v['ti_le']:.1f}%</span>"
+        for b, v in tk["theo_bo"].items()
+    )
+    return (
+        "<div class='sds-hero'>"
+        "<div class='sds-hero-top'>"
+        f"<div><div class='sds-hero-label'>🎯 Tỉ lệ đúng</div>"
+        f"<div class='sds-pct' style='color:{mau}'>{tl:.1f}%</div></div>"
+        f"<div class='sds-hero-count'><b>{g['so_dung']}</b> / {g['so_anh']} ảnh đúng</div></div>"
+        f"<div class='sds-bar'><div style='width:{tl:.1f}%;background:{mau}'></div></div>"
+        f"<div class='sds-hero-sub'>{' · '.join(phan)}</div>"
+        + (f"<div class='sds-chips'>{chip}</div>" if len(tk["theo_bo"]) > 1 else "")
+        + f"<div class='sds-hero-note'>Ảnh có đáp án được tính ĐÚNG khi mỗi tờ có khung app trùng với IoU ≥ "
+        f"{nguong_iou:g} và app không tìm thừa tờ (tờ nằm dưới bị che không tính là thừa). "
+        "Ảnh không có đáp án do bạn tự duyệt.</div>"
+        "</div>" + _CSS_HERO
+    )
+
+
+_CSS_HERO = """
+<style>
+.sds-hero { font-family: Inter, system-ui, sans-serif; background: #fff; border: 1px solid #e2e8f0;
+  border-radius: 16px; padding: 18px 22px; box-shadow: 0 4px 20px -2px rgba(15,23,42,.05); color: #0f172a; }
+.sds-hero-top { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; flex-wrap: wrap; }
+.sds-hero-label { font-size: .85rem; font-weight: 600; color: #64748b; }
+.sds-pct { font-size: 3rem; font-weight: 800; line-height: 1.05; letter-spacing: -.02em; }
+.sds-hero-count { font-size: 1.05rem; color: #334155; padding-bottom: 6px; }
+.sds-hero-count b { font-size: 1.4rem; }
+.sds-bar { height: 10px; background: #e2e8f0; border-radius: 999px; overflow: hidden; margin: 12px 0 10px; }
+.sds-bar > div { height: 100%; border-radius: 999px; }
+.sds-hero-sub { font-size: .9rem; color: #334155; line-height: 1.6; }
+.sds-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.sds-chip { background: #f1f5f9; border: 1px solid #e2e8f0; border-radius: 999px; padding: 4px 12px;
+  font-size: .84rem; color: #334155; }
+.sds-hero-note { margin-top: 10px; font-size: .78rem; color: #94a3b8; line-height: 1.5; }
+.sds-hero-empty { font-size: .92rem; color: #334155; line-height: 1.6; }
+</style>
+"""
+
+
 def main() -> None:
     _inject_modern_ui_css()
 
@@ -1028,14 +1668,22 @@ def main() -> None:
             <div class="sds-brand">
                 <div class="sds-logo">📄</div>
                 <div>
-                    <h1 class="sds-title">Smart Document Scanner</h1>
-                    <p class="sds-subtitle">Quét tài liệu • Nhận diện văn bản OCR • Xuất tệp</p>
+                    <div class="sds-title">Smart Document Scanner</div>
+                    <p class="sds-subtitle">Tách và nắn phẳng tài liệu • Đọc chữ bằng Tesseract • Chạy hàng loạt và chấm tỉ lệ đúng</p>
                 </div>
             </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
+
+    che_do_lam_viec = st.segmented_control(
+        "Chế độ", ["Một ảnh", "Hàng loạt (nhiều ảnh / thư mục)"], default="Một ảnh",
+        key="che_do_lam_viec", label_visibility="collapsed",
+    )
+    if che_do_lam_viec and che_do_lam_viec.startswith("Hàng loạt"):
+        _giao_dien_hang_loat()
+        return
 
     # --- Khu vực Upload + Cài đặt nâng cao thu gọn bên phải ---
     with st.container(border=True):
@@ -1074,21 +1722,36 @@ def main() -> None:
                     index=0,
                 )
                 mau_nen_bu = (255, 255, 255) if lua_chon_mau_nen.startswith("Trắng") else (0, 0, 0)
-                hien_buoc_trung_gian = st.checkbox(
-                    "Hiển thị các bước xử lý ảnh trung gian",
-                    value=False,
+                tim_nhieu_tai_lieu = st.toggle(
+                    "Tự động tìm nhiều tài liệu trong một ảnh",
+                    value=True,
+                    help="Khi ảnh có từ 2 tờ trở lên, cho chọn và xử lý từng tờ riêng.",
+                )
+                to_trang_bi_che = st.toggle(
+                    "Tô trắng phần tờ bị tờ khác che",
+                    value=True,
+                    help="Với tờ nằm dưới, phần bị che (và phần nằm ngoài ảnh) để trắng như bản scan.",
                 )
 
         uploaded_file = st.file_uploader(
             "Tải ảnh tài liệu lên",
-            type=["jpg", "jpeg", "png"],
+            type=["jpg", "jpeg", "png", "webp", "heic", "heif"],
             max_upload_size=20,
-            help="Dung lượng tối đa: 20 MB.",
+            help="Dung lượng tối đa: 20 MB. Ảnh HEIC (iPhone) cần cài thêm pillow-heif.",
             label_visibility="collapsed",
         )
 
     if uploaded_file is None:
-        st.info("Hãy tải lên một ảnh tài liệu (.jpg, .jpeg, .png) để bắt đầu.")
+        st.html(
+            "<div class='sds-steps'>"
+            "<div class='sds-step'><i>1</i><b>Tải ảnh lên</b><span>Ảnh chụp tài liệu (.jpg, .png, .webp). "
+            "Ảnh có nhiều tờ thì app tự tách từng tờ.</span></div>"
+            "<div class='sds-step'><i>2</i><b>Kiểm tra 4 góc</b><span>Kéo các điểm tròn nếu khung chưa khít mép "
+            "giấy; có thể kéo ra ngoài viền ảnh khi ảnh bị mất góc.</span></div>"
+            "<div class='sds-step'><i>3</i><b>Tải kết quả</b><span>Ảnh kiểu bản scan (JPG/PNG/PDF) ở tab "
+            "<i style='all:unset;font-weight:600'>Quét tài liệu</i>, chữ đọc được (TXT/Word) ở tab "
+            "<i style='all:unset;font-weight:600'>Quét văn bản</i>.</span></div></div>"
+        )
         return
 
     du_lieu_anh = uploaded_file.getvalue()
@@ -1115,40 +1778,166 @@ def main() -> None:
         st.session_state["user_edited_corners"] = False
         st.session_state["editor_reset_gen"] = 0
         st.session_state["preview_uri"] = _tao_preview_data_uri(anh_bgr)
+        st.session_state["active_doc"] = None
+        st.session_state["corners_by_doc"] = {}
+        st.session_state["edited_by_doc"] = {}
     elif st.session_state.get("active_canny_sig") != canny_sig:
         st.session_state["active_canny_sig"] = canny_sig
-        if not st.session_state.get("user_edited_corners", False):
-            st.session_state["manual_corners"] = [list(diem) for diem in ket_qua.bon_goc]
-            st.session_state["editor_reset_gen"] = st.session_state.get("editor_reset_gen", 0) + 1
+        # ngưỡng Canny chỉ ảnh hưởng chế độ một tài liệu ("full")
+        if st.session_state.get("active_doc") in (None, "full"):
+            if not st.session_state.get("user_edited_corners", False):
+                st.session_state["manual_corners"] = [list(diem) for diem in ket_qua.bon_goc]
+                st.session_state["editor_reset_gen"] = st.session_state.get("editor_reset_gen", 0) + 1
+        elif not st.session_state.get("edited_by_doc", {}).get("full", False):
+            st.session_state.get("corners_by_doc", {}).pop("full", None)
 
-    # --- Thông báo cảnh báo gọn ---
-    if ket_qua.thieu_goc or ket_qua.can_chinh_thu_cong:
-        st.warning(
-            "⚠️ Ảnh chụp không đủ 4 góc giấy hoặc chụp sát nội dung bên trong.\n"
-            "Vui lòng tự chỉnh 4 góc thủ công (có thể kéo ra ngoài viền ảnh) để không bị mất chữ."
-        )
+    # --- Nhiều tài liệu trong một ảnh: tìm một lần cho mỗi ảnh ---
+    multi_key = f"multi_docs_{file_hash}"
+    if tim_nhieu_tai_lieu and multi_key not in st.session_state:
+        with st.spinner("Đang tìm các tài liệu trong ảnh..."):
+            try:
+                st.session_state[multi_key] = phat_hien_nhieu_tai_lieu(anh_bgr)
+            except Exception:  # noqa: BLE001  # lỗi bất ngờ thì quay về chế độ một tài liệu
+                st.session_state[multi_key] = []
+    ds_tai_lieu = st.session_state.get(multi_key, []) if tim_nhieu_tai_lieu else []
+    che_do_nhieu = len(ds_tai_lieu) >= 2 or any(t.them_tay for t in ds_tai_lieu)
+    goc_tu_dong: dict[str, list] = {"full": [list(p) for p in ket_qua.bon_goc]}
+    goc_tu_dong.update({f"d{i}": [list(p) for p in t.bon_goc] for i, t in enumerate(ds_tai_lieu)})
+    ds_doc_id = [f"d{i}" for i in range(len(ds_tai_lieu))] if che_do_nhieu else []
+    tuy_chon_doc = ds_doc_id + ["full"]
+    if st.session_state.get("active_doc") not in tuy_chon_doc:
+        _chuyen_tai_lieu(tuy_chon_doc[0], goc_tu_dong)
+    doc_dang_chon = st.session_state["active_doc"]
+
+    if che_do_nhieu:
+        # --- Chọn tài liệu khi ảnh có nhiều tờ ---
+        with st.container(border=True):
+            col_tq, col_chon = st.columns([1.25, 1], vertical_alignment="top")
+            with col_tq:
+                tong_quan = _ve_tong_quan_tai_lieu(anh_bgr, ds_tai_lieu, goc_tu_dong, doc_dang_chon)
+                # ảnh dọc không chiếm cả màn hình: giới hạn cao khoảng 560 px
+                st.image(
+                    _chuyen_sang_rgb(tong_quan),
+                    caption="Khung xanh lá = tài liệu đang chỉnh",
+                    width=max(200, min(760, int(560 * tong_quan.shape[1] / tong_quan.shape[0]))),
+                )
+            with col_chon:
+                st.markdown(f"**Phát hiện {len(ds_tai_lieu)} tài liệu trong ảnh**")
+                picker_key = f"doc_picker_{file_hash}"
+
+                def _nhan_lua_chon(doc_id: str) -> str:
+                    # Nhãn phải CỐ ĐỊNH trong suốt phiên làm việc với ảnh: một số bản Streamlit lưu giá trị ô chọn
+                    # theo chữ hiển thị, nhãn đổi giữa chừng sẽ làm mất lựa chọn.
+                    if doc_id == "full":
+                        return _ten_tai_lieu(doc_id)
+                    t = ds_tai_lieu[int(doc_id[1:])]
+                    if t.them_tay:
+                        return f"{_ten_tai_lieu(doc_id)} (thêm tay)"
+                    ghi_chu = [f"tin cậy {t.do_tin_cay:.0%}"]
+                    if t.bi_che:
+                        ghi_chu.append("bị che một phần")
+                    elif t.cham_vien_anh:
+                        ghi_chu.append("chạm viền ảnh")
+                    if t.chong_tai_lieu_khac:
+                        ghi_chu.append("chỉ quét")
+                    return f"{_ten_tai_lieu(doc_id)} ({', '.join(ghi_chu)})"
+
+                nhan_theo_id = {d: _nhan_lua_chon(d) for d in tuy_chon_doc}
+                id_theo_nhan = {v: k for k, v in nhan_theo_id.items()}
+
+                def _khi_chon_tai_lieu() -> None:
+                    # Giá trị trong session_state có thể là chữ hiển thị (tùy bản Streamlit): tra ngược ra mã tài liệu.
+                    gia_tri = st.session_state.get(picker_key)
+                    moi = gia_tri if gia_tri in goc_tu_dong else id_theo_nhan.get(gia_tri)
+                    if moi is not None:
+                        _chuyen_tai_lieu(moi, goc_tu_dong)
+
+                if st.session_state.get(picker_key) != nhan_theo_id[doc_dang_chon]:
+                    st.session_state[picker_key] = nhan_theo_id[doc_dang_chon]
+                st.radio(
+                    "Chọn tài liệu để chỉnh và xử lý",
+                    options=[nhan_theo_id[d] for d in tuy_chon_doc],
+                    key=picker_key,
+                    on_change=_khi_chon_tai_lieu,
+                )
+                da_chinh = [
+                    _ten_tai_lieu(d) for d in ds_doc_id
+                    if st.session_state.get("edited_by_doc", {}).get(d)
+                    or (d == doc_dang_chon and st.session_state.get("user_edited_corners"))
+                ]
+                if da_chinh:
+                    st.caption("Đã chỉnh góc tay: " + ", ".join(da_chinh))
+                b_them, b_xoa = st.columns(2)
+                if b_them.button("➕ Thêm tài liệu", key=f"them_tl_{file_hash}", width="stretch",
+                                 help="App tìm sót một tờ (hoặc gộp hai tờ làm một)? Thêm khung mới rồi kéo 4 góc."):
+                    _them_tai_lieu_tay(multi_key, anh_bgr, goc_tu_dong)
+                    st.rerun()
+                if doc_dang_chon != "full" and b_xoa.button(
+                        "🗑️ Bỏ tài liệu này", key=f"xoa_tl_{file_hash}", width="stretch",
+                        help="Khung này không phải một tờ giấy (app nhận nhầm)."):
+                    _bo_tai_lieu(multi_key, doc_dang_chon, file_hash, goc_tu_dong)
+                    st.rerun()
+                if doc_dang_chon != "full":
+                    t_chon = ds_tai_lieu[int(doc_dang_chon[1:])]
+                    if t_chon.them_tay:
+                        st.info("Khung do bạn thêm: kéo 4 góc vào đúng mép tờ giấy.")
+                    m1, m2 = st.columns(2)
+                    m1.metric("Độ tin cậy", f"{t_chon.do_tin_cay:.0%}")
+                    m2.metric("Tỉ lệ diện tích", f"{t_chon.ti_le_dien_tich:.0%}")
+                    if t_chon.bi_che:
+                        st.warning(
+                            "Tờ này bị tờ khác đè: khung được dựng lại từ phần nhìn thấy"
+                            + (", phần bị che để trắng." if to_trang_bi_che else ".")
+                            + " Kiểm tra 4 góc."
+                        )
+                    elif t_chon.cham_vien_anh:
+                        st.warning("Tờ này chạm viền ảnh nên có thể đã bị cắt mất một phần. Kiểm tra 4 góc.")
+                    if t_chon.chong_tai_lieu_khac:
+                        st.info("Tờ này chồng lên tờ khác nên chỉ nắn phẳng như bản scan, không đọc chữ.")
+                st.caption(
+                    "Mỗi tờ giữ góc và hướng xoay riêng; thiết lập cải thiện ảnh dùng chung. "
+                    "Tờ đứng riêng mới đọc chữ; tờ chồng lên nhau chỉ quét. "
+                    "Xuất PDF nhiều trang và đọc chữ tất cả các tờ ở tab Kết quả."
+                )
     else:
-        st.success(f"✅ {ket_qua.thong_bao}")
+        if tim_nhieu_tai_lieu and st.button(
+                "➕ Ảnh có nhiều tờ mà app chỉ thấy một? Thêm tài liệu", key=f"them_tl0_{file_hash}",
+                help="Tách thủ công: thêm khung cho từng tờ rồi kéo 4 góc của mỗi khung."):
+            if not ds_tai_lieu:
+                # chưa có tờ nào: giữ khung toàn ảnh hiện tại làm tờ thứ nhất
+                st.session_state[multi_key] = [TaiLieuPhatHien(
+                    bon_goc=[list(map(float, p)) for p in _goc_cua_tai_lieu("full", goc_tu_dong)],
+                    ti_le_dien_tich=0.0, do_bam_canh=0.0, do_phu_giay=0.0, do_tin_cay=0.0, them_tay=True)]
+            _them_tai_lieu_tay(multi_key, anh_bgr, goc_tu_dong)
+            st.rerun()
+        # --- Thông báo cảnh báo gọn ---
+        if ket_qua.thieu_goc or ket_qua.can_chinh_thu_cong:
+            st.warning(
+                "⚠️ Ảnh chụp không đủ 4 góc giấy hoặc chụp sát nội dung bên trong.\n"
+                "Vui lòng tự chỉnh 4 góc thủ công (có thể kéo ra ngoài viền ảnh) để không bị mất chữ."
+            )
+        else:
+            st.success(f"✅ {ket_qua.thong_bao}")
 
-    # --- Cụm 4 thẻ chỉ số nhỏ gọn ---
-    ten_phuong_phap = {
-        "tu_giac": "Tứ giác (Canny)",
-        "ngoai_suy_goc": "Ngoại suy góc ngoài biên",
-        "min_area_rect": "Hình chữ nhật bao nhỏ nhất",
-        "toan_bo_anh": "Giữ toàn bộ khung ảnh",
-    }.get(ket_qua.phuong_phap, ket_qua.phuong_phap)
+        # --- Cụm 4 thẻ chỉ số nhỏ gọn ---
+        ten_phuong_phap = {
+            "tu_giac": "Tứ giác (Canny)",
+            "ngoai_suy_goc": "Ngoại suy góc ngoài biên",
+            "min_area_rect": "Hình chữ nhật bao nhỏ nhất",
+            "toan_bo_anh": "Giữ toàn bộ khung ảnh",
+        }.get(ket_qua.phuong_phap, ket_qua.phuong_phap)
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Phương pháp", ten_phuong_phap)
-    c2.metric("Độ tin cậy", f"{ket_qua.do_tin_cay:.0%}")
-    c3.metric("Tỉ lệ diện tích", f"{ket_qua.ti_le_dien_tich:.0%}")
-    c4.metric("Góc ngoài viền ảnh", str(ket_qua.so_goc_ngoai_bien))
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Phương pháp", ten_phuong_phap)
+        c2.metric("Độ tin cậy", f"{ket_qua.do_tin_cay:.0%}")
+        c3.metric("Tỉ lệ diện tích", f"{ket_qua.ti_le_dien_tich:.0%}")
+        c4.metric("Góc ngoài viền ảnh", str(ket_qua.so_goc_ngoai_bien))
 
     st.markdown("<div style='height: 8px;'></div>", unsafe_allow_html=True)
 
     # --- Khởi tạo trước các giá trị điều khiển để nắn phẳng & cải thiện luôn hoạt động dù đang ở tab nào ---
     bon_goc_hien_tai = st.session_state["manual_corners"]
-    rotation_key = f"rotation_angle_{file_hash}"
+    rotation_key = f"rotation_angle_{file_hash}_{doc_dang_chon}"
     if rotation_key not in st.session_state:
         st.session_state[rotation_key] = 0
 
@@ -1158,9 +1947,12 @@ def main() -> None:
     nguong_key = f"enhance_thresh_{file_hash}"
     bin_key = f"enhance_bin_method_{file_hash}"
     closing_key = f"enhance_closing_{file_hash}"
+    nan_dong_key = f"enhance_nan_dong_{file_hash}"
+    if nan_dong_key not in st.session_state:
+        st.session_state[nan_dong_key] = True
 
     if che_do_key not in st.session_state:
-        st.session_state[che_do_key] = "Màu (khử bóng)"
+        st.session_state[che_do_key] = "Scan (nền trắng, chữ đen)"
     if sang_key not in st.session_state:
         st.session_state[sang_key] = 0
     if net_key not in st.session_state:
@@ -1193,7 +1985,7 @@ def main() -> None:
             with tab_goc:
                 b1, b2, b3 = st.columns(3)
                 if b1.button("🔄 Khôi phục", width="stretch"):
-                    st.session_state["manual_corners"] = [list(diem) for diem in ket_qua.bon_goc]
+                    st.session_state["manual_corners"] = [list(diem) for diem in goc_tu_dong[doc_dang_chon]]
                     st.session_state["user_edited_corners"] = False
                     st.session_state["editor_reset_gen"] = st.session_state.get("editor_reset_gen", 0) + 1
                     st.rerun()
@@ -1252,9 +2044,17 @@ def main() -> None:
                 st.caption(f"Hướng xoay hiện tại: {int(st.session_state[rotation_key])}°")
 
             with tab_cai_thien:
+                st.toggle(
+                    "Tự xoay đúng chiều & nắn thẳng dòng chữ",
+                    key=nan_dong_key,
+                    help=(
+                        "Dò các dòng chữ: xoay trang về đúng chiều đọc (nếu chưa xoay tay ở tab Xoay ảnh), "
+                        "xoay theo độ nghiêng chung rồi kéo phẳng chỗ giấy cong để dòng chữ nằm ngang."
+                    ),
+                )
                 st.radio(
                     "Chế độ hiển thị tài liệu",
-                    options=["Màu (khử bóng)", "Xám (CLAHE)", "Đen trắng (Nhị phân)"],
+                    options=list(CHE_DO_MAP.keys()),
                     horizontal=True,
                     key=che_do_key,
                 )
@@ -1263,8 +2063,13 @@ def main() -> None:
                 c_param1.slider("Độ sáng", -100, 100, step=5, key=sang_key)
                 c_param2.slider("Độ nét", 0.0, 3.0, step=0.2, key=net_key)
 
-                if st.session_state[che_do_key] == "Đen trắng (Nhị phân)":
-                    c_param3.slider("Mức ngưỡng", 2, 30, step=1, key=nguong_key)
+                if st.session_state[che_do_key] == "Scan (nền trắng, chữ đen)":
+                    c_param3.slider("Độ đậm chữ", 2, 30, step=1, key=nguong_key)
+                elif st.session_state[che_do_key] == "Đen trắng (Nhị phân)":
+                    c_param3.slider(
+                        "Mức ngưỡng", 2, 30, step=1, key=nguong_key,
+                        help="Adaptive: cao hơn thì ít điểm đen hơn (chữ mảnh, sạch nền). Otsu: cao hơn thì chữ đậm hơn.",
+                    )
                     st.radio(
                         "Thuật toán nhị phân hóa",
                         options=["Adaptive Threshold", "Otsu"],
@@ -1272,12 +2077,14 @@ def main() -> None:
                         key=bin_key,
                     )
                 else:
-                    c_param3.caption("Mức ngưỡng chỉ áp dụng ở chế độ Đen trắng.")
+                    c_param3.caption("Mức ngưỡng chỉ áp dụng ở chế độ Đen trắng / Scan.")
 
-                st.checkbox(
-                    "Dùng Morphological Closing ước lượng nền (khử bóng đậm tốt hơn)",
-                    key=closing_key,
-                )
+                # Scan / Đen trắng tự ước lượng nền bằng phép đóng bên trong, nên tùy chọn này chỉ có ở Màu / Xám
+                if st.session_state[che_do_key] in ("Màu (khử bóng)", "Xám (CLAHE)"):
+                    st.checkbox(
+                        "Dùng Morphological Closing ước lượng nền (khử bóng đậm tốt hơn)",
+                        key=closing_key,
+                    )
 
     # --- Tính toán nắn phẳng & cải thiện ảnh ---
     so_goc_ngoai = dem_goc_ngoai_bien(bon_goc_hien_tai, chieu_rong_goc, chieu_cao_goc)
@@ -1299,29 +2106,28 @@ def main() -> None:
             tu_dong_sap_xep=False,
             cho_phep_ngoai_bien=True,
             mau_nen=mau_nen_bu,
+            canh_dai_toi_thieu=CANH_DAI_TOI_THIEU_KHI_NAN,
         )
+        t_dang_chon = _thong_tin_tai_lieu(doc_dang_chon, ds_tai_lieu)
+        if to_trang_bi_che and t_dang_chon is not None and t_dang_chon.vung_thay:
+            scanned_bgr = nan_phoi_canh_to_trang_phan_bi_che(
+                scanned_bgr, goc_da_chuan_hoa, t_dang_chon.vung_thay, mau_nen=mau_nen_bu
+            )
     except ValueError as loi:
         loi_nan_goc = str(loi)
 
     ket_qua_anh: np.ndarray | None = None
     anh_hien_thi = None
+    trang_thai_nan_dong: str | None = None
     che_do_label = st.session_state[che_do_key]
 
     if scanned_bgr is not None:
-        goc_xoay = int(st.session_state[rotation_key])
-        if goc_xoay == 90:
-            scanned_bgr = cv2.rotate(scanned_bgr, cv2.ROTATE_90_CLOCKWISE)
-        elif goc_xoay == 180:
-            scanned_bgr = cv2.rotate(scanned_bgr, cv2.ROTATE_180)
-        elif goc_xoay == 270:
-            scanned_bgr = cv2.rotate(scanned_bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
-
-        che_do_map = {
-            "Màu (khử bóng)": "mau",
-            "Xám (CLAHE)": "xam",
-            "Đen trắng (Nhị phân)": "den_trang",
-        }
-        che_do_chon = che_do_map[che_do_label]
+        scanned_bgr = _xoay_anh(scanned_bgr, int(st.session_state[rotation_key]))
+        if st.session_state[nan_dong_key]:
+            scanned_bgr, trang_thai_nan_dong = _nan_dong_chu_cache(
+                scanned_bgr, int(st.session_state[rotation_key]) == 0  # đã xoay tay thì không tự xoay chiều
+            )
+        che_do_chon = CHE_DO_MAP[che_do_label]
         phuong_phap_bin = (
             "adaptive" if str(st.session_state[bin_key]).startswith("Adaptive") else "otsu"
         )
@@ -1342,6 +2148,24 @@ def main() -> None:
         )
     else:
         che_do_chon = "mau"
+
+    tham_so_cai_thien = {
+        "che_do": CHE_DO_MAP[che_do_label],
+        "do_sang": float(st.session_state[sang_key]),
+        "do_net": float(st.session_state[net_key]),
+        "muc_nguong": int(st.session_state[nguong_key]),
+        "phuong_phap_bin": "adaptive" if str(st.session_state[bin_key]).startswith("Adaptive") else "otsu",
+        "dung_closing_nen": bool(st.session_state[closing_key]),
+    }
+    # chữ ký trạng thái của mọi tờ: đổi góc / xoay / thiết lập thì kết quả "tất cả tài liệu" cũ hết hiệu lực
+    chu_ky_tat_ca = hashlib.md5(repr((
+        [_goc_cua_tai_lieu(d, goc_tu_dong) for d in ds_doc_id],
+        [st.session_state.get(f"rotation_angle_{file_hash}_{d}", 0) for d in ds_doc_id],
+        sorted(tham_so_cai_thien.items()), mau_nen_bu, tu_dong_sap_xep, to_trang_bi_che,
+        bool(st.session_state[nan_dong_key]),
+    )).encode()).hexdigest()[:12]
+    chi_quet = che_do_nhieu and _chi_quet(doc_dang_chon, ds_tai_lieu)
+    ds_doc_doc_chu = [d for d in ds_doc_id if not _chi_quet(d, ds_tai_lieu)]
 
     # --- Cột phải: Kết quả (Quét tài liệu, So sánh Trước / Sau, Các bước xử lý) + Xuất tệp ở dưới ---
     with col_preview:
@@ -1375,7 +2199,11 @@ def main() -> None:
                 if anh_hien_thi is not None and scanned_bgr is not None:
                     st.image(
                         anh_hien_thi,
-                        caption=f"Kết quả • {che_do_label} • {scanned_bgr.shape[1]} × {scanned_bgr.shape[0]} px",
+                        caption=(
+                            (f"{_ten_tai_lieu(doc_dang_chon)} • " if che_do_nhieu else "")
+                            + f"Kết quả • {che_do_label} • {scanned_bgr.shape[1]} × {scanned_bgr.shape[0]} px"
+                            + (f" • {trang_thai_nan_dong}" if trang_thai_nan_dong else "")
+                        ),
                         width="stretch",
                     )
 
@@ -1417,8 +2245,50 @@ def main() -> None:
                             width="stretch",
                         )
 
+                if che_do_nhieu:
+                    with st.container(border=True):
+                        st.markdown(f"**Xuất tất cả {len(ds_doc_id)} tài liệu**")
+                        pdf_all_key = f"pdf_all_{file_hash}"
+                        if st.button("Tạo PDF nhiều trang (mỗi tờ một trang)", key=f"btn_{pdf_all_key}"):
+                            with st.spinner("Đang nắn phẳng và cải thiện từng tờ..."):
+                                xu_ly = _xu_ly_tat_ca_tai_lieu(
+                                    anh_bgr, ds_doc_id, goc_tu_dong, file_hash,
+                                    tham_so_cai_thien, mau_nen_bu, tu_dong_sap_xep,
+                                    ds_tai_lieu, to_trang_bi_che, bool(st.session_state[nan_dong_key]),
+                                )
+                            loi = [f"{_ten_tai_lieu(d)}: {e}" for d, _, _, e in xu_ly if e]
+                            anh_ok = [a for _, _, a, e in xu_ly if a is not None]
+                            st.session_state[pdf_all_key] = (
+                                chu_ky_tat_ca, _pdf_nhieu_trang(anh_ok) if anh_ok else None, loi,
+                            )
+                        da_luu = st.session_state.get(pdf_all_key)
+                        if da_luu is not None:
+                            for dong_loi in da_luu[2]:
+                                st.error(f"Bỏ qua {dong_loi}")
+                            if da_luu[0] != chu_ky_tat_ca:
+                                st.caption("Góc, hướng xoay hoặc thiết lập đã đổi: bấm lại để tạo PDF mới.")
+                            elif da_luu[1] is not None:
+                                st.download_button(
+                                    "📄 Tải PDF tất cả tài liệu",
+                                    data=da_luu[1],
+                                    file_name=f"tat_ca_tai_lieu_{che_do_chon}.pdf",
+                                    mime="application/pdf",
+                                    type="primary",
+                                    width="stretch",
+                                )
+
             # Tab 2: Cho phép chọn OCR toàn ảnh hoặc khoanh một vùng duy nhất.
-            if tab_ocr.open:
+            if tab_ocr.open and chi_quet:
+                with tab_ocr:
+                    st.info(
+                        f"{_ten_tai_lieu(doc_dang_chon)} chồng lên tờ khác nên chỉ quét (nắn phẳng), không đọc chữ. "
+                        "Ảnh đã nắn ở tab Quét tài liệu."
+                        + (
+                            f" Chọn một tờ đứng riêng ({', '.join(_ten_tai_lieu(d) for d in ds_doc_doc_chu)}) để đọc chữ."
+                            if ds_doc_doc_chu else " Ảnh này không có tờ nào đứng riêng để đọc chữ."
+                        )
+                    )
+            elif tab_ocr.open:
                 with tab_ocr:
                     anh_ocr = ket_qua_anh if ket_qua_anh is not None else anh_bgr
                     nguon_ocr = "Ảnh đã xử lý" if ket_qua_anh is not None else "Ảnh gốc"
@@ -1446,16 +2316,24 @@ def main() -> None:
                                 label_visibility="visible",
                             )
 
+                        # Tesseract đọc chính (offline); Gemini chỉ là bước soát lỗi tùy chọn sau khi đã có kết quả.
+                        engine_ocr = ENGINE_TESS
+                        engine_slug = "t"
+                        anh_mau = (
+                            scanned_bgr
+                            if scanned_bgr is not None and scanned_bgr.shape[:2] == anh_ocr.shape[:2]
+                            else None
+                        )
                         if st.session_state[mode_key] == "Toàn bộ ảnh":
                             # OCR toàn trang tự chạy một lần cho mỗi ảnh; giữ kết quả khi đổi tab.
-                            full_result_key = f"ocr_full_result_{file_hash}_{ocr_image_hash}"
-                            full_status_key = f"ocr_full_status_{file_hash}_{ocr_image_hash}"
-                            full_error_key = f"ocr_full_error_{file_hash}_{ocr_image_hash}"
+                            full_result_key = f"ocr_full_result_{file_hash}_{ocr_image_hash}{engine_slug}"
+                            full_status_key = f"ocr_full_status_{file_hash}_{ocr_image_hash}{engine_slug}"
+                            full_error_key = f"ocr_full_error_{file_hash}_{ocr_image_hash}{engine_slug}"
 
                             if full_status_key not in st.session_state:
                                 try:
                                     with st.spinner("Đang nhận diện văn bản trên toàn bộ ảnh..."):
-                                        full_result = nhan_dien_van_ban(anh_ocr)
+                                        full_result = _chay_nhan_dien(anh_ocr, anh_mau, engine_ocr)
                                     st.session_state[full_result_key] = full_result
                                     st.session_state[full_status_key] = "done" if full_result else "empty"
                                 except ImportError as loi:
@@ -1482,11 +2360,9 @@ def main() -> None:
                                         caption=f"Đã phát hiện {len(full_result)} dòng/vùng văn bản trên toàn ảnh",
                                         width="stretch",
                                     )
-                                    full_text_key = f"ocr_full_text_{file_hash}_{ocr_image_hash}"
+                                    full_text_key = f"ocr_full_text_{file_hash}_{ocr_image_hash}{engine_slug}"
                                     if full_text_key not in st.session_state:
-                                        st.session_state[full_text_key] = "\n".join(
-                                            item["text"] for item in full_result
-                                        )
+                                        st.session_state[full_text_key] = _van_ban_tu_ket_qua(full_result)
                                     st.markdown("**Kiểm tra và chỉnh sửa nội dung**")
                                     st.text_area(
                                         "Văn bản nhận diện",
@@ -1515,6 +2391,10 @@ def main() -> None:
                                         )
                                     except ImportError:
                                         full_ex2.warning("Chưa cài thư viện python-docx.")
+                                    _khu_sua_bang_gemini(
+                                        anh_ocr, anh_mau, full_result, full_text_key,
+                                        f"suagem_{file_hash}_{ocr_image_hash}",
+                                    )
 
                         else:
                             # Chọn đúng một vùng; vùng mới thay thế vùng cũ.
@@ -1567,16 +2447,17 @@ def main() -> None:
                                 if crop_ocr.size == 0:
                                     st.warning("Vùng chọn không hợp lệ. Hãy khoanh lại vùng khác.")
                                 else:
-                                    crop_hash = hashlib.md5(ma_hoa_anh(crop_ocr, ".png")).hexdigest()[:10]
+                                    crop_hash = hashlib.md5(ma_hoa_anh(crop_ocr, ".png")).hexdigest()[:10] + engine_slug
                                     result_key = f"ocr_region_result_{file_hash}_{ocr_image_hash}_{crop_hash}"
                                     crop_status_key = f"{status_key}_{crop_hash}"
                                     crop_error_key = f"{error_key}_{crop_hash}"
                                     crop_text_key = f"{text_key}_{crop_hash}"
 
+                                    crop_mau = anh_mau[y:y + h, x:x + w] if anh_mau is not None else None
                                     if crop_status_key not in st.session_state:
                                         try:
                                             with st.spinner("Đang nhận diện vùng văn bản đã chọn..."):
-                                                region_result = nhan_dien_van_ban(crop_ocr)
+                                                region_result = _chay_nhan_dien(crop_ocr, crop_mau, engine_ocr)
                                             st.session_state[result_key] = region_result
                                             st.session_state[crop_status_key] = "done" if region_result else "empty"
                                         except ImportError as loi:
@@ -1602,7 +2483,7 @@ def main() -> None:
                                                 caption=f"Vùng cắt • {w} × {h} px",
                                                 width="stretch",
                                             )
-                                            recognized_text = "\n".join(item["text"] for item in region_result)
+                                            recognized_text = _van_ban_tu_ket_qua(region_result)
                                             if crop_text_key not in st.session_state:
                                                 st.session_state[crop_text_key] = recognized_text
                                             st.markdown("**Kiểm tra và chỉnh sửa nội dung**")
@@ -1633,6 +2514,65 @@ def main() -> None:
                                                 )
                                             except ImportError:
                                                 ex2.warning("Chưa cài thư viện python-docx.")
+                                            _khu_sua_bang_gemini(
+                                                crop_ocr, crop_mau, region_result, crop_text_key, f"suagem_{crop_hash}",
+                                            )
+
+                    if che_do_nhieu and len(ds_doc_doc_chu) >= 2:
+                        st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
+                        with st.container(border=True):
+                            st.markdown(f"**Đọc chữ tất cả {len(ds_doc_doc_chu)} tờ đứng riêng**")
+                            if len(ds_doc_doc_chu) < len(ds_doc_id):
+                                st.caption("Bỏ qua các tờ chồng lên nhau (chỉ quét).")
+                            st.caption("Đọc bằng Tesseract, mỗi tờ đọc riêng.")
+                            ocr_all_key = f"ocr_all_{file_hash}_{engine_slug}"
+                            if st.button("Đọc tất cả tài liệu", key=f"btn_{ocr_all_key}", type="primary"):
+                                xu_ly = _xu_ly_tat_ca_tai_lieu(
+                                    anh_bgr, ds_doc_doc_chu, goc_tu_dong, file_hash,
+                                    tham_so_cai_thien, mau_nen_bu, tu_dong_sap_xep,
+                                    ds_tai_lieu, to_trang_bi_che, bool(st.session_state[nan_dong_key]),
+                                )
+                                phan: list[str] = []
+                                tien_do = st.progress(0.0, text="Đang đọc...")
+                                for so, (doc_id, phang, da_xu_ly, loi_tl) in enumerate(xu_ly, start=1):
+                                    tieu_de = f"===== {_ten_tai_lieu(doc_id)} ====="
+                                    if loi_tl:
+                                        phan.append(f"{tieu_de}\n[Không nắn phẳng được: {loi_tl}]")
+                                    else:
+                                        try:
+                                            kq_tl = _chay_nhan_dien(da_xu_ly, phang, engine_ocr)
+                                            phan.append(f"{tieu_de}\n{_van_ban_tu_ket_qua(kq_tl)}")
+                                        except Exception as loi:  # noqa: BLE001
+                                            phan.append(f"{tieu_de}\n[Lỗi nhận diện: {loi}]")
+                                    tien_do.progress(so / len(xu_ly), text=f"Đã đọc {so}/{len(xu_ly)} tài liệu")
+                                tien_do.empty()
+                                st.session_state[ocr_all_key] = chu_ky_tat_ca
+                                st.session_state[f"{ocr_all_key}_text"] = "\n\n".join(phan)
+                            if f"{ocr_all_key}_text" in st.session_state:
+                                if st.session_state.get(ocr_all_key) != chu_ky_tat_ca:
+                                    st.caption("Góc, hướng xoay hoặc thiết lập đã đổi sau lần đọc này: bấm lại để cập nhật.")
+                                st.text_area("Văn bản tất cả tài liệu", height=260, key=f"{ocr_all_key}_text")
+                                van_ban_all = st.session_state.get(f"{ocr_all_key}_text", "")
+                                a1, a2 = st.columns(2)
+                                a1.download_button(
+                                    "📄 Tải TXT (tất cả)",
+                                    data=tao_file_txt(van_ban_all),
+                                    file_name="van_ban_tat_ca_tai_lieu.txt",
+                                    mime="text/plain",
+                                    width="stretch",
+                                    key=f"dl_txt_{ocr_all_key}",
+                                )
+                                try:
+                                    a2.download_button(
+                                        "📝 Tải Word (tất cả)",
+                                        data=tao_file_docx(van_ban_all),
+                                        file_name="van_ban_tat_ca_tai_lieu.docx",
+                                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                        width="stretch",
+                                        key=f"dl_docx_{ocr_all_key}",
+                                    )
+                                except ImportError:
+                                    a2.warning("Chưa cài python-docx.")
 
             # Tab 3: Gom phần so sánh và các bước xử lý ảnh vào cùng một tab.
             if tab_phan_tich.open:
@@ -1704,36 +2644,6 @@ def main() -> None:
                                 width="stretch",
                             )
 
-    # --- Bước trung gian khi bật tùy chọn trong Cài đặt nâng cao ---
-    if hien_buoc_trung_gian:
-        st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
-        with st.container(border=True):
-            st.markdown("**Các bước tiền xử lý ảnh trung gian**")
-            anh_resize, _, _ = thu_nho_anh_de_tim_goc(anh_bgr)
-            gray = cv2.cvtColor(anh_resize, cv2.COLOR_BGR2GRAY)
-            blur = cv2.GaussianBlur(gray, (5, 5), 0)
-            edges = cv2.Canny(
-                blur,
-                50 if nguong_duoi is None else int(nguong_duoi),
-                150 if nguong_tren is None else int(nguong_tren),
-            )
-            closed_edges = trich_xuat_bien_dong(
-                anh_resize,
-                nguong_canny_duoi=nguong_duoi,
-                nguong_canny_tren=nguong_tren,
-            )
-            _, paper_mask = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-
-            s1, s2 = st.columns(2)
-            with s1:
-                st.image(_chuyen_sang_rgb(anh_bgr), caption="Ảnh gốc (đã chuẩn hóa hướng EXIF)", width="stretch")
-                st.image(gray, caption="Ảnh Grayscale", width="stretch")
-                st.image(blur, caption="Ảnh Gaussian Blur", width="stretch")
-            with s2:
-                st.image(edges, caption="Ảnh Canny Edge", width="stretch")
-                st.image(closed_edges, caption="Ảnh sau Morphological Closing", width="stretch")
-                st.image(paper_mask, caption="Ảnh phân ngưỡng Otsu", width="stretch")
-
 
 if __name__ == "__main__":
-    main()
+    main()

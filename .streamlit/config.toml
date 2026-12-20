@@ -1,0 +1,15 @@
+# Giao diện: màu chủ đạo xanh cho khớp với CSS trong app.py (mặc định của Streamlit là đỏ)
+[theme]
+base = "light"
+primaryColor = "#2563eb"
+backgroundColor = "#f8fafc"
+secondaryBackgroundColor = "#f1f5f9"
+textColor = "#0f172a"
+
+[client]
+# ẩn nút Deploy và menu nhà phát triển trên thanh trên cùng
+toolbarMode = "minimal"
+
+[server]
+# ảnh điện thoại có thể lớn; app tự giới hạn 20 MB mỗi ảnh
+maxUploadSize = 200

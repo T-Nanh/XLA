@@ -1,6 +1,11 @@
-streamlit>=1.50
+streamlit>=1.52  # app dùng tính năng của bản mới; gặp lỗi lạ thì: python -m pip install -U streamlit
 numpy>=1.26
 opencv-python-headless>=4.9
 Pillow>=10.0
 pytesseract>=0.3.13
 python-docx>=1.1
+openpyxl>=3.1
+jiwer>=3.0
+google-genai>=1.0
+# Tùy chọn: mở ảnh HEIC của iPhone
+# pillow-heif>=0.16
