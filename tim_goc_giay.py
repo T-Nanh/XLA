@@ -27,6 +27,9 @@ except Exception:  # noqa: BLE001
     pass
 
 
+# đổi mỗi khi sửa thuật toán dò góc: app dò lại ảnh đang mở thay vì giữ góc của bản cũ
+PHIEN_BAN_DO_GOC = "2026-12-22.8"
+
 CHIEU_CAO_CHUAN = 700
 TI_LE_DIEN_TICH_TOI_THIEU = 0.25
 GOC_NOI_NHO_NHAT = 60.0
@@ -655,6 +658,127 @@ def _ngoai_suy_tu_giac_tu_vung_giay(
     return None
 
 
+def _cac_mat_na_tach_nen(anh_bgr: np.ndarray) -> list[np.ndarray]:
+    """Nhiều cách tách giấy khỏi nền: mặt nạ thường, và mặt nạ trên ảnh đã làm phẳng vân bằng trung vị.
+
+    Phép đóng (xóa chữ) làm vân đá sáng lên gần bằng giấy; trung vị thì không, vì vân sáng chỉ chiếm phần nhỏ mỗi vùng.
+    """
+    cao, rong = anh_bgr.shape[:2]
+    cac_mat_na = [_mat_na_giay(anh_bgr)]
+    for co in (0.02, 0.035):
+        phang = cv2.medianBlur(anh_bgr, max(5, int(co * min(cao, rong))) | 1)
+        sang = cv2.cvtColor(phang, cv2.COLOR_BGR2HSV)[:, :, 2]
+        cac_mat_na.append(cv2.threshold(sang, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1])
+        # mức xanh lam tách giấy khỏi nền ngả xanh lục/vàng/nâu tốt hơn độ sáng
+        cac_mat_na.append(cv2.threshold(phang[:, :, 0], 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1])
+    return cac_mat_na
+
+
+def _ngoai_suy_sau_khi_lam_sach(
+    anh_bgr: np.ndarray,
+    ti_le_dien_tich_toi_thieu: float,
+    goc_nho_nhat: float,
+    goc_lon_nhat: float,
+) -> tuple[np.ndarray, float, list[float]] | None:
+    """Ngoại suy lại khi đường bao giấy bị lởm chởm vì vân nền sáng (đá, gạch, vệt nắng) dính vào mép giấy.
+
+    Tách giấy theo cả độ sáng lẫn màu rồi mở hình thái với nhân lớn dần để cắt các mảng nền dính vào. Khung chỉ được
+    nhận khi phần cạnh nằm trong ảnh bám đúng mép thật (gradient), nên không ghép bừa trên nền nhiều vân.
+    """
+    cao, rong = anh_bgr.shape[:2]
+    xam = cv2.cvtColor(anh_bgr, cv2.COLOR_BGR2GRAY)
+    k5 = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    grad: list[np.ndarray] = []
+    for anh in (cv2.GaussianBlur(cv2.morphologyEx(xam, cv2.MORPH_CLOSE, k5), (5, 5), 0), cv2.GaussianBlur(xam, (3, 3), 0)):
+        grad += [cv2.Sobel(anh, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(anh, cv2.CV_32F, 0, 1, ksize=3)]
+
+    # ảnh đã xóa chữ, để so độ sáng hai bên cạnh
+    nen_sang = cv2.GaussianBlur(cv2.morphologyEx(xam, cv2.MORPH_CLOSE, k5), (5, 5), 0).astype(np.float32)
+
+    cac_mat_na = _cac_mat_na_tach_nen(anh_bgr)
+    for mat_na in cac_mat_na:
+        for ti_le_nhan in (0.02, 0.05, 0.09):
+            k = int(ti_le_nhan * min(cao, rong)) | 1
+            # đệm lặp mép để phép mở không gọt phần giấy nằm sát viền ảnh
+            dem = cv2.copyMakeBorder(mat_na, k, k, k, k, cv2.BORDER_REPLICATE)
+            sach = cv2.morphologyEx(dem, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))[k:-k, k:-k]
+            cac_bao, _ = cv2.findContours(sach, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            if not cac_bao:
+                break
+            bao = max(cac_bao, key=cv2.contourArea)
+            if cv2.contourArea(bao) < ti_le_dien_tich_toi_thieu * cao * rong:
+                break
+            kq = _ngoai_suy_tu_giac_tu_vung_giay(
+                bao, rong, cao, ti_le_dien_tich_toi_thieu, goc_nho_nhat, goc_lon_nhat
+            )
+            if kq is None:
+                continue
+            khung = _ep_canh_vao_mep(kq[0], tuple(grad), nen_sang, rong, cao)
+            if khung is None:
+                continue
+            goc = tinh_4_goc_noi(khung)
+            if cv2.isContourConvex(khung.reshape(-1, 1, 2)) and all(goc_nho_nhat <= g <= goc_lon_nhat for g in goc):
+                return khung, float(cv2.contourArea(khung)) / float(rong * cao), goc
+    return None
+
+
+def _ep_canh_vao_mep(
+    tu_giac: np.ndarray, grad: tuple, nen_sang: np.ndarray, rong: int, cao: int, ti_le_doi: float = 0.05
+) -> np.ndarray | None:
+    """Dời từng cạnh (tối đa ~5% cỡ ảnh ở mỗi đầu) về đúng mép giấy, chỉ xét phần cạnh nằm trong ảnh.
+
+    Chỗ đúng là chỗ phía trong sáng hơn phía ngoài trên suốt chiều dài cạnh; vân đá chỉ sáng/tối lác đác nên thua.
+
+    Trả khung mới, hoặc None nếu có cạnh không bám mép thật nào hay ít hơn 3 cạnh nhìn thấy được trong ảnh.
+    """
+    q = np.asarray(tu_giac, np.float64)
+    lech_max = max(6, int(ti_le_doi * min(rong, cao)))
+    do_lech = np.arange(-lech_max, lech_max + 1, 2)
+    tam = q.mean(axis=0)
+
+    def _sang(z: np.ndarray) -> np.ndarray:
+        return nen_sang[np.round(z[:, 1]).astype(int).clip(0, cao - 1), np.round(z[:, 0]).astype(int).clip(0, rong - 1)]
+    cac_duong, so_canh = [], 0
+    for i in range(4):
+        p, r = q[i], q[(i + 1) % 4]
+        dai = float(np.hypot(*(r - p)))
+        if dai < 1:
+            return None
+        huong = (r - p) / dai
+        phap = np.array([-huong[1], huong[0]])
+        if np.dot(tam - (p + r) / 2, phap) < 0:
+            phap = -phap  # hướng vào trong tờ giấy
+        diem = p + (r - p) * np.linspace(0.03, 0.97, max(2, int(dai / 3)))[:, None]
+        trong = (diem[:, 0] > 4) & (diem[:, 1] > 4) & (diem[:, 0] < rong - 5) & (diem[:, 1] < cao - 5)
+        d = diem[trong]
+        if len(d) * 3 < 0.1 * min(rong, cao):  # cạnh nằm ngoài ảnh: không có gì để kiểm, giữ nguyên
+            cac_duong.append((huong[0], huong[1], p[0], p[1]))
+            continue
+        t = np.linspace(0.0, 1.0, len(d))[:, None]
+        tot = (-1e9, 0, 0)
+        for a in do_lech:
+            for b in do_lech:
+                x = d + phap * (a * (1 - t) + b * t)
+                chenh = np.clip(_sang(x + 5 * phap) - _sang(x - 5 * phap), -10.0, 40.0).mean()
+                diem_so = float(chenh) - 2.0 * (abs(a) + abs(b)) / (2 * lech_max)
+                if diem_so > tot[0]:
+                    tot = (diem_so, a, b)
+        dau, cuoi = d[0] + tot[1] * phap, d[-1] + tot[2] * phap
+        v = (cuoi - dau) / max(1e-6, float(np.hypot(*(cuoi - dau))))
+        x, n = dau + (cuoi - dau) * t, np.array([-v[1], v[0]])
+        bam = (_diem_co_mep(x, n, grad[0], grad[1], rong, cao) | _diem_co_mep(x, n, grad[2], grad[3], rong, cao)).mean()
+        if bam < 0.55:
+            return None
+        cac_duong.append((v[0], v[1], dau[0], dau[1]))
+        so_canh += 1
+    if so_canh < 3:
+        return None
+    dinh = [_giao_diem_hai_duong_thang(cac_duong[i - 1], cac_duong[i]) for i in range(4)]
+    if any(x is None for x in dinh):
+        return None
+    return sap_xep_4_goc(np.array(dinh))
+
+
 def _tu_giac_bi_bao_trong_vung_giay(
     tu_giac: np.ndarray,
     duong_bao_giay: np.ndarray | None,
@@ -1003,6 +1127,10 @@ def _phat_hien_4_goc_co_ban(
                 goc_nho_nhat=goc_nho_nhat,
                 goc_lon_nhat=goc_lon_nhat,
             )
+            if ket_qua_ngoai_suy is None:
+                ket_qua_ngoai_suy = _ngoai_suy_sau_khi_lam_sach(
+                    anh_resize, ti_le_dien_tich_toi_thieu, goc_nho_nhat, goc_lon_nhat
+                )
             if ket_qua_ngoai_suy is not None:
                 tu_giac_ns, ti_le_dt, cac_goc_noi = ket_qua_ngoai_suy
                 bon_goc_anh_goc = _quy_doi_va_kep_bien(
@@ -1094,7 +1222,55 @@ def _phat_hien_4_goc_co_ban(
     )
 
 
+def chuan_hoa_sang_mau(anh_bgr: np.ndarray) -> np.ndarray:
+    """Đưa ảnh thiếu sáng / ám màu đèn về mức bình thường TRƯỚC khi dò góc (chỉ để dò, ảnh xuất ra không đổi).
+
+    Các ngưỡng gradient, độ sáng, độ bão hòa của bộ dò là số cố định, chỉnh cho ảnh đủ sáng và giấy gần trắng.
+    Lấy vùng sáng nhất, ít màu nhất trong nửa sáng của ảnh làm "giấy", rồi nhân từng kênh cho nó về trắng xám.
+    """
+    if anh_bgr is None or anh_bgr.ndim != 3 or anh_bgr.size == 0:
+        return anh_bgr
+    he = max(1, max(anh_bgr.shape[:2]) // 400)
+    nho = cv2.medianBlur(cv2.resize(anh_bgr, (max(8, anh_bgr.shape[1] // he), max(8, anh_bgr.shape[0] // he)),
+                                    interpolation=cv2.INTER_AREA), 5)
+    v = nho.max(axis=2)
+    nguong, _ = cv2.threshold(v, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    sang = nho[v >= max(nguong, np.percentile(v, 60))].astype(np.float32)
+    if len(sang) < 50:
+        return anh_bgr
+    muc = np.median(sang, axis=0)  # màu giấy dưới ánh đèn hiện tại
+    dinh = float(np.percentile(v, 95))
+    if dinh < 8:
+        return anh_bgr
+    he_so = np.ones(3, np.float32)
+    bao_hoa = 1.0 - float(muc.min()) / max(1.0, float(muc.max()))
+    if 0.12 < bao_hoa < 0.55:  # ám màu vừa phải là do đèn; đậm hơn nữa thì là vật có màu thật, không đụng
+        he_so = np.clip(float(muc.max()) / np.maximum(muc, 1.0), 1.0, 2.0).astype(np.float32)
+    if dinh < 170:
+        he_so = he_so * min(6.0, 215.0 / dinh)
+    if float(he_so.max()) < 1.08:
+        return anh_bgr
+    ra = np.clip(anh_bgr.astype(np.float32) * he_so, 0, 255).astype(np.uint8)
+    return cv2.GaussianBlur(ra, (3, 3), 0) if float(he_so.min()) > 2.0 else ra  # nhân nhiều thì nhiễu cũng tăng
+
+
 def phat_hien_4_goc(anh_bgr: np.ndarray, *args, **kwargs) -> KetQuaPhatHien:
+    """Dò 4 góc một tờ (xem _phat_hien_4_goc_da_chuan_hoa), trên ảnh đã chuẩn hóa sáng và màu."""
+    from dataclasses import replace
+
+    anh = chuan_hoa_sang_mau(anh_bgr)
+    kq = _phat_hien_4_goc_da_chuan_hoa(anh, *args, **kwargs)
+    if kq.phuong_phap == "toan_bo_anh" or _khung_co_mep(anh, kq.bon_goc):
+        return kq
+    # khung không nằm trên mép giấy nào (thường là khối chữ hoặc hình trong trang chụp sát): lấy cả ảnh
+    cao, rong = anh_bgr.shape[:2]
+    return replace(kq, bon_goc=_lay_4_goc_toan_anh(rong, cao), phuong_phap="toan_bo_anh", do_tin_cay=0.0,
+                   ti_le_dien_tich=1.0, cac_goc_noi=[90.0] * 4, goc_nghieng_deskew=None, thieu_goc=False,
+                   so_goc_ngoai_bien=0, can_chinh_thu_cong=True, canh_cham_bien=[],
+                   thong_bao="Không thấy mép giấy rõ ràng nên lấy cả ảnh; hãy kéo 4 góc nếu ảnh có nền.")
+
+
+def _phat_hien_4_goc_da_chuan_hoa(anh_bgr: np.ndarray, *args, **kwargs) -> KetQuaPhatHien:
     """Chạy trọn bộ pipeline phát hiện 4 góc tài liệu (Bước 1 -> Bước 4), có xử lý thiếu góc.
 
     Thêm một bước kiểm tra: trang chụp sát (giấy phủ kín khung ảnh) thì không có mép giấy, bộ dò dễ bắt nhầm
@@ -1106,9 +1282,12 @@ def phat_hien_4_goc(anh_bgr: np.ndarray, *args, **kwargs) -> KetQuaPhatHien:
         from dataclasses import replace
 
         x0, y0, x1, y1 = khung
-        kq = phat_hien_4_goc(anh_bgr[y0:y1, x0:x1], *args, **kwargs)
+        kq = _phat_hien_4_goc_da_chuan_hoa(anh_bgr[y0:y1, x0:x1], *args, **kwargs)
         return replace(kq, bon_goc=[[float(x) + x0, float(y) + y0] for x, y in kq.bon_goc])
     kq = _phat_hien_4_goc_co_ban(anh_bgr, *args, **kwargs)
+    if kwargs.get("tu_dong_ngoai_suy", True):
+        kq = _thu_lai_neu_lay_ca_anh(anh_bgr, kq)
+        kq = _ep_khung_ngoai_suy(anh_bgr, kq)
     if kq.phuong_phap == "toan_bo_anh" or not _ngoai_khung_van_la_trang_giay(anh_bgr, kq.bon_goc):
         return kq
     from dataclasses import replace
@@ -1126,6 +1305,56 @@ def phat_hien_4_goc(anh_bgr: np.ndarray, *args, **kwargs) -> KetQuaPhatHien:
         thieu_goc=False,
         so_goc_ngoai_bien=0,
         can_chinh_thu_cong=False,
+    )
+
+
+def _ep_khung_ngoai_suy(anh_bgr: np.ndarray, kq: KetQuaPhatHien) -> KetQuaPhatHien:
+    """Khung ngoại suy dựng từ mặt nạ sáng thường rộng hơn giấy khi mảng nền sáng dính vào mép: ép từng cạnh về mép thật."""
+    if kq.phuong_phap != "ngoai_suy_goc":
+        return kq
+    from dataclasses import replace
+
+    nho, sx, sy = thu_nho_anh_de_tim_goc(anh_bgr)
+    cao, rong = nho.shape[:2]
+    xam = cv2.cvtColor(nho, cv2.COLOR_BGR2GRAY)
+    k5 = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    nen = cv2.GaussianBlur(cv2.morphologyEx(xam, cv2.MORPH_CLOSE, k5), (5, 5), 0)
+    grad: list[np.ndarray] = []
+    for anh in (nen, cv2.GaussianBlur(xam, (3, 3), 0)):
+        grad += [cv2.Sobel(anh, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(anh, cv2.CV_32F, 0, 1, ksize=3)]
+    cu = np.asarray(kq.bon_goc, np.float64) / [sx, sy]
+    moi = _ep_canh_vao_mep(cu, tuple(grad), nen.astype(np.float32), rong, cao, 0.08)
+    if moi is None or not cv2.isContourConvex(moi.reshape(-1, 1, 2)):
+        return kq
+    cac_goc = tinh_4_goc_noi(moi)
+    dt_cu, dt_moi = cv2.contourArea(cu.astype(np.float32)), cv2.contourArea(moi)
+    if not all(GOC_NOI_NHO_NHAT <= g <= GOC_NOI_LON_NHAT for g in cac_goc) or not 0.8 <= dt_moi / max(dt_cu, 1.0) <= 1.15:
+        return kq
+    bon_goc = _quy_doi_va_kep_bien(moi, sx, sy, rong, cao, kep_trong_anh=False)
+    return replace(kq, bon_goc=bon_goc, cac_goc_noi=cac_goc, ti_le_dien_tich=round(dt_moi / float(rong * cao), 4),
+                   so_goc_ngoai_bien=dem_goc_ngoai_bien(bon_goc, anh_bgr.shape[1], anh_bgr.shape[0]))
+
+
+def _thu_lai_neu_lay_ca_anh(anh_bgr: np.ndarray, kq: KetQuaPhatHien) -> KetQuaPhatHien:
+    """Bộ dò trả về cả khung ảnh: thử tách giấy khỏi nền nhiều vân lần nữa trước khi chịu lấy cả ảnh."""
+    from dataclasses import replace
+
+    cao, rong = anh_bgr.shape[:2]
+    lech = np.abs(np.asarray(kq.bon_goc) - np.asarray(_lay_4_goc_toan_anh(rong, cao))) / [rong, cao]
+    if lech.max() > 0.02:
+        return kq
+    nho, sx, sy = thu_nho_anh_de_tim_goc(anh_bgr)
+    thu = _ngoai_suy_sau_khi_lam_sach(nho, TI_LE_DIEN_TICH_TOI_THIEU, GOC_NOI_NHO_NHAT, GOC_NOI_LON_NHAT)
+    if thu is None:
+        return kq
+    khung, ti_le, cac_goc = thu
+    bon_goc = _quy_doi_va_kep_bien(khung, sx, sy, rong, cao, kep_trong_anh=False)
+    so_ngoai = dem_goc_ngoai_bien(bon_goc, rong, cao)
+    return replace(
+        kq, bon_goc=bon_goc, phuong_phap="ngoai_suy_goc", do_tin_cay=0.6, ti_le_dien_tich=round(ti_le, 4),
+        cac_goc_noi=cac_goc, goc_nghieng_deskew=None, thieu_goc=so_ngoai > 0, so_goc_ngoai_bien=so_ngoai,
+        can_chinh_thu_cong=True,
+        thong_bao="Đã tách tờ giấy khỏi nền nhiều vân; hãy xem lại 4 góc và kéo chỉnh nếu cần.",
     )
 
 
@@ -1378,6 +1607,7 @@ NGUONG_GRADIENT_MEP = 60.0    # Sobel 3x3 trên ảnh 0-255 đã làm mờ; bư�
 SO_DUONG_TOI_DA = 80
 GOC_LECH_CAP_DOI_DIEN = 28.0  # lượt 2: độ lệch hướng tối đa giữa hai mép đối nhau (phối cảnh mạnh)
 GIOI_HAN_NGOAI_ANH = 0.25     # góc tứ giác được nằm ngoài ảnh tối đa 25% kích thước ảnh (tờ bị cắt ở mép)
+TI_LE_PHU_KIN_ANH = 0.75      # tờ chiếm từ mức này diện tích ảnh: không ngoại suy cạnh bị viền ảnh cắt
 
 
 @dataclass
@@ -1453,6 +1683,24 @@ def _mat_na_giay_ca_bong(anh: np.ndarray, mat_na: np.ndarray) -> np.ndarray:
     return kq
 
 
+def _lap_hinh_trong_trang(mat_na: np.ndarray) -> np.ndarray:
+    """Hình ảnh, ô tô màu in trên trang là "lỗ" trong mặt nạ giấy nhưng vẫn thuộc trang: lấp lại.
+
+    Chỉ lấp lỗ được giấy bao kín và nhỏ hơn phần giấy bao quanh nó (khoảng nền hở giữa mấy tờ xếp vòng thì to)."""
+    bao, cap = cv2.findContours(mat_na, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if cap is None:
+        return mat_na
+    ra = mat_na.copy()
+    for i, c in enumerate(bao):
+        cha = cap[0][i][3]
+        if cha < 0:
+            continue
+        dt = cv2.contourArea(c)
+        if dt < 0.5 * cv2.contourArea(bao[cha]):
+            cv2.drawContours(ra, [c], -1, 255, -1)
+    return ra
+
+
 def _mat_na_giay(anh: np.ndarray) -> np.ndarray:
     """Vùng giấy: sáng (Otsu trên kênh V) và ít màu. Chỉ đóng nhẹ trước khi lấy màu để không lấp khe giữa các tờ."""
     md = min(anh.shape[:2])
@@ -1471,7 +1719,7 @@ def _mat_na_giay(anh: np.ndarray) -> np.ndarray:
     mat_na = _them_giay_bi_bong(anh, mat_na, sang, bao_hoa, nguong_sang, k5, md)
     k_lon = cv2.getStructuringElement(cv2.MORPH_RECT, (max(9, md // 45) | 1,) * 2)
     mat_na = cv2.morphologyEx(mat_na, cv2.MORPH_CLOSE, k_lon)  # lấp lỗ do chữ
-    return cv2.morphologyEx(mat_na, cv2.MORPH_OPEN, k5)
+    return _lap_hinh_trong_trang(cv2.morphologyEx(mat_na, cv2.MORPH_OPEN, k5))
 
 
 def _doan_thang_dai(anh_xam: np.ndarray, do_dai_toi_thieu: float) -> np.ndarray:
@@ -1670,7 +1918,9 @@ def _thay_canh_vien_anh(
     Thay mỗi cạnh viền ảnh bằng:
       1. đoạn mép giấy THẬT còn thấy ở phía đó (vd. mép trái lộ ra gần góc trên-trái rồi mới chạy ra ngoài ảnh),
          nếu có: giữ đúng độ nghiêng thật của mép, không đoán;
-      2. nếu không có: đường song song với cạnh đối diện, đi qua điểm giấy xa nhất còn nhìn thấy.
+      2. nếu không có, cạnh đối diện là mép thật và tờ không phủ gần kín ảnh: đường song song với cạnh đối diện,
+         đi qua điểm giấy xa nhất còn nhìn thấy;
+      3. còn lại: giữ viền ảnh.
     Góc mới có thể nằm ngoài ảnh; khi nắn, phần ngoài ảnh được bù màu nền.
     bo_duong = (i, k, j, l): i // j và k // l là hai cặp cạnh đối nhau.
     """
@@ -1682,6 +1932,7 @@ def _thay_canh_vien_anh(
     if len(xs) == 0:
         return tu_giac
     diem_giay = np.stack([xs, ys], axis=1).astype(np.float64)
+    phu_kin_anh = cv2.countNonZero(vung_tu_giac) >= TI_LE_PHU_KIN_ANH * vung_tu_giac.size
 
     # mép thật trên đường bao phần giấy nhìn thấy của tờ này
     mep_that: list[tuple[float, float, float]] = []
@@ -1721,30 +1972,29 @@ def _thay_canh_vien_anh(
                 tot = m
         return None if tot is None else (tot[0], tot[1], False)
 
-    def _thay(canh: tuple, doi_dien: tuple, ben_canh: tuple) -> tuple:
+    def _thay(canh: tuple, doi_dien: tuple) -> tuple:
         if not canh[2]:
             return canh
         that = _mep_that_thay_cho(canh, doi_dien)
         if that is not None:
             return that
-        if doi_dien[2]:
-            # hai cạnh đối nhau đều là viền ảnh: lấy hướng vuông góc với cặp cạnh còn lại
-            if ben_canh[2]:
-                return canh
-            theta = (ben_canh[0] + np.pi / 2) % np.pi
-        else:
-            theta = doi_dien[0]
+        # Không có mép thật thì chỉ ngoại suy khi tờ nhỏ so với ảnh và cạnh đối diện là mép thật. Giấy phủ kín bề
+        # ngang/dọc (hai cạnh đối đều là viền ảnh) hoặc chiếm gần hết ảnh: phần bị cắt không đoán được, và hướng cạnh
+        # đối diện đã méo do phối cảnh nên ngoại suy theo nó làm xoay cả khung. Giữ viền ảnh (độ nghiêng của chữ
+        # do bước nắn dòng chữ xử lý sau).
+        if doi_dien[2] or phu_kin_anh:
+            return canh
+        theta = doi_dien[0]
         phap = np.array([-np.sin(theta), np.cos(theta)])
         chieu = diem_giay @ phap
         # cạnh viền ảnh nằm ở phía nào so với cạnh đối diện?
         tam_canh = phap @ np.array([-np.sin(canh[0]), np.cos(canh[0])]) * canh[1]
-        tam_doi = float(np.median(chieu)) if doi_dien[2] else doi_dien[1] * float(
-            phap @ np.array([-np.sin(doi_dien[0]), np.cos(doi_dien[0])]))
+        tam_doi = doi_dien[1] * float(phap @ np.array([-np.sin(doi_dien[0]), np.cos(doi_dien[0])]))
         rho = float(chieu.max()) if tam_canh >= tam_doi else float(chieu.min())
         return (theta, rho, False)
 
-    i2, j2 = _thay(i, j, k), _thay(j, i, k)
-    k2, l2 = _thay(k, l, i), _thay(l, k, i)
+    i2, j2 = _thay(i, j), _thay(j, i)
+    k2, l2 = _thay(k, l), _thay(l, k)
     diem4 = [_giao_diem(i2, k2), _giao_diem(k2, j2), _giao_diem(j2, l2), _giao_diem(l2, i2)]
     if any(p is None for p in diem4):
         return tu_giac
@@ -1753,6 +2003,14 @@ def _thay_canh_vien_anh(
     if (not cv2.isContourConvex(moi.astype(np.float32).reshape(-1, 1, 2))
             or not all(55.0 <= g <= 125.0 for g in tinh_4_goc_noi(moi))
             or (np.abs(moi) > 3 * max(rong, cao)).any()):
+        return tu_giac
+
+    def _meo(q: np.ndarray) -> float:
+        d = [float(np.hypot(*(q[(z + 1) % 4] - q[z]))) for z in range(4)]
+        return max(max(d[0], d[2]) / max(1.0, min(d[0], d[2])), max(d[1], d[3]) / max(1.0, min(d[1], d[3])))
+
+    # mép thay thế ngắn/nhiễu có thể xòe hẳn ra ngoài ảnh: hai cạnh đối chênh nhau quá nhiều so với khung cũ thì bỏ
+    if _meo(moi) > 1.35 and _meo(moi) > 1.25 * _meo(np.asarray(tu_giac, np.float64)):
         return tu_giac
     return moi
 
@@ -2328,6 +2586,12 @@ def _khung_bo_vien_don_sac(anh_bgr: np.ndarray) -> tuple[int, int, int, int] | N
         return None
     if (x1 - x0) * (y1 - y0) > 0.96 * cao * rong:
         return None
+    # lề trắng của trang chụp sát cũng "một màu", nhưng ngay trong lề là chữ xen giấy cùng màu, không phải mép của
+    # một tấm ảnh: cắt theo đó sẽ mất lề và chữ sát lề
+    mep = [(xam[y0 + 2, x0:x1], hang_tb[0], y0 > 0), (xam[y1 - 3, x0:x1], hang_tb[-1], y1 < cao),
+           (xam[y0:y1, x0 + 2], cot_tb[0], x0 > 0), (xam[y0:y1, x1 - 3], cot_tb[-1], x1 < rong)]
+    if any(co and np.mean(np.abs(v.astype(np.float32) - m) > 8) < 0.5 for v, m, co in mep):
+        return None
     return x0, y0, x1, y1
 
 
@@ -2343,19 +2607,1533 @@ def _bo_neu_toan_khung_trong(anh_bgr: np.ndarray, ds: list) -> list:
     return [] if _dem_ky_tu_trong_khung(anh_bgr, ca_anh) >= NGUONG_KHUNG_NHIEU_CHU else ds
 
 
+def _ghep_manh_cua_mot_trang(anh_bgr: np.ndarray, ds: list) -> list:
+    """Một trang bị chém thành vài khung theo dòng chữ gạch chân / dòng kẻ ngang: thay các mảnh bằng khung cả trang.
+
+    Khung cả trang lấy từ bộ dò một tờ. Chỉ ghép khi mảnh nằm gọn trong khung đó, mọi cạnh nhìn thấy của mảnh
+    hoặc nằm sát cạnh khung cả trang, hoặc là cạnh GIẢ (hai bên đều là giấy sáng như nhau và vạch không chạy hết tới mép
+    giấy: dòng chữ có lề, còn khe giữa hai tờ thì chạy suốt), và mảnh có ít nhất một cạnh giả. Hai tờ thật
+    nằm cạnh hay đè lên nhau không thỏa: cạnh của chúng không trùng khung chung, hoặc có nền / bóng ở giữa.
+    """
+    if not ds:
+        return ds
+    k = phat_hien_4_goc(anh_bgr)
+    if k.phuong_phap not in ("tu_giac", "ngoai_suy_goc"):
+        return ds
+    nho, sx, sy = thu_nho_anh_de_tim_goc(anh_bgr, CHIEU_CAO_NHIEU_TL)
+    cao, rong = nho.shape[:2]
+    md = min(cao, rong)
+    trang = np.asarray(k.bon_goc, np.float64) / [sx, sy]
+    mat_na = _mat_na_giay_ca_bong(nho, _mat_na_giay(nho))
+    xam = cv2.cvtColor(nho, cv2.COLOR_BGR2GRAY)
+    co = max(9, md // 60) | 1  # xóa cả nét gạch chân đậm trước khi so độ sáng hai bên
+    nen = cv2.GaussianBlur(cv2.morphologyEx(xam, cv2.MORPH_CLOSE, np.ones((co, co), np.uint8)), (5, 5), 0).astype(np.float32)
+
+    def _to(q: np.ndarray) -> np.ndarray:
+        m = np.zeros((cao, rong), np.uint8)
+        cv2.fillPoly(m, [np.round(q).astype(np.int32)], 1)
+        return m
+
+    def _kc(x: np.ndarray, p: np.ndarray, r: np.ndarray) -> float:
+        v, w = r - p, x - p
+        return abs(float(v[0] * w[1] - v[1] * w[0])) / (float(np.hypot(*v)) + 1e-9)
+
+    gan = cv2.GaussianBlur(xam, (3, 3), 0)
+    gx, gy = cv2.Sobel(gan, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(gan, cv2.CV_32F, 0, 1, ksize=3)
+
+    def _canh_gia(p: np.ndarray, r: np.ndarray) -> bool:
+        dai = float(np.hypot(*(r - p)))
+        if dai < 1:
+            return False
+        phap = np.array([-(r - p)[1], (r - p)[0]]) / dai
+        d = p + (r - p) * np.linspace(0.05, 0.95, max(10, int(dai / 3)))[:, None]
+        lech = 0.02 * md
+        a, b = np.round(d + phap * lech).astype(int), np.round(d - phap * lech).astype(int)
+        ok = np.ones(len(d), bool)
+        for z in (a, b):
+            ok &= (z[:, 0] >= 0) & (z[:, 1] >= 0) & (z[:, 0] < rong) & (z[:, 1] < cao)
+        if ok.mean() < 0.4:
+            return False
+        a, b = a[ok], b[ok]
+        giay = (mat_na[a[:, 1], a[:, 0]] > 0) & (mat_na[b[:, 1], b[:, 0]] > 0)
+        # độ sáng MẶT GIẤY hai bên: lấy mức sáng cao trong một dải rộng, để dòng chữ kề bên không kéo tối một phía
+        def _muc_giay(huong: float) -> np.ndarray:
+            hang = []
+            for o in np.linspace(0.01, 0.045, 8) * md * huong:
+                z = np.round(d[ok] + phap * o).astype(int)
+                hang.append(nen[z[:, 1].clip(0, cao - 1), z[:, 0].clip(0, rong - 1)])
+            return np.percentile(np.array(hang), 75, axis=0)
+
+        g1, g2 = _muc_giay(1.0), _muc_giay(-1.0)
+        chenh = np.abs(g1 - g2) / np.maximum(np.maximum(g1, g2), 1.0)
+        if not (giay.mean() >= 0.85 and np.median(chenh) < 0.12 and np.percentile(chenh, 80) < 0.3):
+            return False
+        # đoạn sát hai đầu (lề giấy): dòng chữ thì trống ở ít nhất một đầu, khe/mép giữa hai tờ thì vẫn có vạch
+        trong_le = []
+        for dau in (np.linspace(0.02, 0.07, 20), np.linspace(0.93, 0.98, 20)):
+            z = p + (r - p) * dau[:, None]
+            tt = (z[:, 0] > 3) & (z[:, 1] > 3) & (z[:, 0] < rong - 4) & (z[:, 1] < cao - 4)
+            if tt.mean() > 0.7:
+                trong_le.append(float(_diem_co_mep(z[tt], phap, gx, gy, rong, cao).mean()) < 0.4)
+        return any(trong_le)
+
+    def _trong_anh(p: np.ndarray, r: np.ndarray) -> float:
+        d = p + (r - p) * np.linspace(0.02, 0.98, 60)[:, None]
+        return float(((d[:, 0] > 3) & (d[:, 1] > 3) & (d[:, 0] < rong - 4) & (d[:, 1] < cao - 4)).mean())
+
+    def _sat_canh_trang(p: np.ndarray, r: np.ndarray) -> bool:
+        for z in range(4):
+            a, b = trang[z], trang[(z + 1) % 4]
+            u, v = (r - p) / np.hypot(*(r - p)), (b - a) / np.hypot(*(b - a))
+            if abs(float(u @ v)) >= np.cos(np.radians(8)) and max(_kc(p, a, b), _kc(r, a, b)) <= 0.05 * md:
+                return True
+        return False
+
+    m_trang = _to(trang)
+    dt_trang = max(1, int(m_trang.sum()))
+    manh = []
+    for i, t in enumerate(ds):
+        q = np.asarray(t.bon_goc, np.float64) / [sx, sy]
+        m = _to(q)
+        dt = max(1, int(m.sum()))
+        if int((m & m_trang).sum()) < 0.92 * dt or dt > 0.92 * dt_trang:
+            continue
+        so_trung, so_gia, hong = 0, 0, False
+        for j in range(4):
+            p, r = q[j], q[(j + 1) % 4]
+            if np.hypot(*(r - p)) < 1:
+                hong = True
+                break
+            if _sat_canh_trang(p, r):
+                so_trung += 1
+            elif _canh_gia(p, r):
+                so_gia += 1
+            elif _trong_anh(p, r) > 0.15:  # cạnh nằm ngoài ảnh thì không xét được, bỏ qua
+                hong = True
+                break
+        if not hong and so_gia >= 1 and so_trung >= 2:
+            manh.append(i)
+    if not manh:
+        return ds
+    # các mảnh của một trang xếp cạnh nhau, không đè lên nhau
+    tong = np.zeros((cao, rong), np.uint8)
+    for i in manh:
+        m = _to(np.asarray(ds[i].bon_goc, np.float64) / [sx, sy])
+        if int((m & tong).sum()) > 0.12 * max(1, int(m.sum())):
+            return ds
+        tong |= m
+    # còn tờ khác nằm phần lớn trong khung cả trang mà không phải mảnh: không chắc, giữ nguyên
+    for i, t in enumerate(ds):
+        if i not in manh:
+            m = _to(np.asarray(t.bon_goc, np.float64) / [sx, sy])
+            if int((m & m_trang).sum()) > 0.5 * max(1, int(m.sum())):
+                return ds
+    goc = ds[manh[0]]
+    ca_trang = TaiLieuPhatHien(
+        bon_goc=[[round(float(x), 2), round(float(y), 2)] for x, y in k.bon_goc],
+        ti_le_dien_tich=round(dt_trang / float(cao * rong), 4),
+        do_bam_canh=goc.do_bam_canh, do_phu_giay=goc.do_phu_giay,
+        do_tin_cay=0.9 if k.so_goc_ngoai_bien else 0.95,
+        cham_vien_anh=bool(k.so_goc_ngoai_bien or k.thieu_goc),
+    )
+    con_lai = [t for i, t in enumerate(ds) if i not in manh]
+    return sorted(con_lai + [ca_trang], key=lambda t: (int(np.mean([p[1] for p in t.bon_goc]) // (anh_bgr.shape[0] / 3)),
+                                                       np.mean([p[0] for p in t.bon_goc])))
+
+
+def _to_duoi_cung_mat_phang(
+    vung: np.ndarray, tren: np.ndarray, tg_tren: np.ndarray, grad: tuple, rong: int, cao: int
+) -> tuple[np.ndarray, np.ndarray, float] | None:
+    """Khung tờ dưới, dùng phối cảnh của tờ trên: hai tờ nằm trên cùng mặt bàn, nên nắn theo tờ trên (coi là khổ A4)
+    thì tờ dưới cũng thành hình chữ nhật. Cạnh bị che vì thế suy ra được đúng hướng, không phải đoán trên ảnh xiên."""
+    cac_bao, _ = cv2.findContours(vung, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cac_bao:
+        return None
+    bao = max(cac_bao, key=cv2.contourArea)
+    gan = cv2.dilate(tren, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))) > 0
+    mep = _mep_that_tu_duong_bao(bao, gan, rong, cao, grad)
+    if not mep:
+        return None
+    q = sap_xep_4_goc(tg_tren)
+    ngang = np.hypot(*(q[1] - q[0])) + np.hypot(*(q[2] - q[3]))
+    doc = np.hypot(*(q[3] - q[0])) + np.hypot(*(q[2] - q[1]))
+    w, h = (1000.0, 1414.0) if doc >= ngang else (1414.0, 1000.0)
+    H = cv2.getPerspectiveTransform(q.astype(np.float32), np.float32([[0, 0], [w, 0], [w, h], [0, h]]))
+
+    def _doi(z: np.ndarray, m: np.ndarray) -> np.ndarray:
+        return cv2.perspectiveTransform(np.asarray(z, np.float64).reshape(-1, 1, 2), m).reshape(-1, 2)
+
+    diem_anh = bao.reshape(-1, 2).astype(np.float64)
+    diem = _doi(diem_anh, H)
+    if not np.isfinite(diem).all() or np.abs(diem).max() > 12000:
+        return None
+    # hướng tờ dưới trên mặt bàn: trung bình có trọng số các mép thật, gộp hai hướng vuông góc làm một
+    tong = 0j
+    canh = []
+    for th, rho, dai in mep:
+        u, n = np.array([np.cos(th), np.sin(th)]), np.array([-np.sin(th), np.cos(th)])
+        gan_mep = diem_anh[np.abs(diem_anh @ n - rho) < 3]
+        if len(gan_mep) < 5:
+            continue
+        t = gan_mep @ u
+        hai = _doi(np.array([n * rho + u * t.min(), n * rho + u * t.max()]), H)
+        v = hai[1] - hai[0]
+        tong += dai * np.exp(4j * np.arctan2(v[1], v[0]))
+        canh.append((hai, dai))
+    if not canh:
+        return None
+    goc = np.angle(tong) / 4
+    cac_mep = []
+    for truc in (np.array([np.cos(goc), np.sin(goc)]), np.array([-np.sin(goc), np.cos(goc)])):
+        chieu = diem @ truc
+        thap, cao_ = float(np.percentile(chieu, 0.3)), float(np.percentile(chieu, 99.7))
+        for hai, dai in canh:  # bám mép thật nếu có mép vuông góc với trục này
+            v = (hai[1] - hai[0]) / max(1e-6, float(np.hypot(*(hai[1] - hai[0]))))
+            if abs(float(v @ truc)) < 0.2:
+                vt = float(hai.mean(axis=0) @ truc)
+                if abs(vt - thap) < 60:
+                    thap = vt
+                elif abs(vt - cao_) < 60:
+                    cao_ = vt
+        cac_mep.append((truc, thap, cao_))
+    (t1, a0, a1), (t2, b0, b1) = cac_mep
+    # tờ bị cắt ở mép ảnh hoặc bị che mất một đầu: chiều thấy được ngắn hơn khổ A4 thì giữ nguyên, không đoán thêm
+    goc4 = np.array([t1 * a + t2 * b for a, b in ((a0, b0), (a1, b0), (a1, b1), (a0, b1))])
+    tg = _doi(goc4, np.linalg.inv(H))
+    if not np.isfinite(tg).all() or (np.abs(tg) > 3 * max(rong, cao)).any():
+        return None
+    tg = sap_xep_4_goc(tg).astype(np.float64)
+    if not cv2.isContourConvex(tg.astype(np.float32).reshape(-1, 1, 2)):
+        return None
+    m = np.zeros((cao, rong), np.uint8)
+    cv2.fillPoly(m, [np.round(tg).astype(np.int32)], 255)
+    if cv2.countNonZero(cv2.bitwise_and(m, vung)) < 0.93 * cv2.countNonZero(vung):
+        return None
+    # phần khung nhìn thấy được phải đúng là phần giấy nhìn thấy, không lấn ra mặt bàn
+    ngoai = cv2.bitwise_and(m, cv2.bitwise_not(cv2.dilate(cv2.bitwise_or(vung, tren), np.ones((9, 9), np.uint8))))
+    if cv2.countNonZero(ngoai) > 0.10 * cv2.countNonZero(vung):
+        return None
+    return tg, diem_anh, float(min(1.0, sum(d for _, d in canh) / max(1.0, cv2.arcLength(bao, True))))
+
+
+def _cat_dai_vai_co_van(anh_bgr: np.ndarray, ds: list) -> list:
+    """Khung kéo dài quá mép giấy sang vải sọc / nền có vân mịn (bước xóa chữ làm vân sáng lên như giấy): cắt lại.
+
+    Xét hai lề của khung: lề giấy thật phẳng lì (kể cả khi nằm trong bóng), còn vải thì vân chạy suốt tới lề.
+    Gặp một dải ngang mà mọi lề nhìn thấy đều có vân thì chỉ giữ phần giấy dài nhất, rồi ép cạnh mới về mép thật.
+    """
+    from dataclasses import replace
+
+    if not ds:
+        return ds
+    nho, sx, sy = thu_nho_anh_de_tim_goc(anh_bgr, CHIEU_CAO_NHIEU_TL)
+    cao, rong = nho.shape[:2]
+    xam = cv2.cvtColor(nho, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    tb = cv2.blur(xam, (9, 9))
+    van = np.sqrt(np.maximum(cv2.blur(xam * xam, (9, 9)) - tb * tb, 0)) / np.maximum(tb, 20.0)
+    khung = [np.asarray(t.bon_goc, np.float64) / [sx, sy] for t in ds]
+    kq = list(ds)
+    N = 160
+    for i, t in enumerate(ds):
+        q = khung[i].copy()
+        che = [khung[j].astype(np.float32).reshape(-1, 1, 2) for j in range(len(ds)) if j != i and t.bi_che and not ds[j].bi_che]
+        doi = False
+        for truc in (0, 1):  # 0: xét dải ngang (cắt trên/dưới); 1: dải dọc (cắt trái/phải)
+            a, b, c, d = (q[0], q[1], q[2], q[3]) if truc == 0 else (q[3], q[0], q[1], q[2])
+            # hàng thứ v đi từ (a->d) tới (b->c); lề là hai đầu của hàng
+            v = (np.arange(N) + 0.5)[:, None] / N
+            trai, phai = a + (d - a) * v, b + (c - b) * v
+            le = []
+            for goc, xa in ((trai, phai), (phai, trai)):
+                cot = np.full((N, 6), np.nan)
+                thay = 0
+                # đầu hàng bị tờ khác che hoặc nằm ngoài ảnh: lùi vào tới chỗ nhìn thấy
+                for z in range(N):
+                    for lui in np.linspace(0.02, 0.4, 20):
+                        p0 = goc[z] + (xa[z] - goc[z]) * lui
+                        if not (3 < p0[0] < rong - 4 and 3 < p0[1] < cao - 4):
+                            continue
+                        if any(cv2.pointPolygonTest(k, (float(p0[0]), float(p0[1])), True) > -6 for k in che):
+                            continue
+                        for n, them in enumerate(np.linspace(0.0, 0.05, 6)):
+                            p1 = goc[z] + (xa[z] - goc[z]) * (lui + them)
+                            cot[z, n] = van[int(np.clip(p1[1], 0, cao - 1)), int(np.clip(p1[0], 0, rong - 1))]
+                        thay += 1
+                        break
+                if thay > 0.5 * N:
+                    le.append(np.where(np.isnan(cot).all(axis=1), 0.0, np.nanmedian(np.where(np.isnan(cot), 0.0, cot), axis=1)))
+            if len(le) < 2:
+                continue
+            # và phải có vân gần khắp bề ngang: hàng chữ, bảng biểu luôn chừa khoảng trống nên không bị coi là vải
+            ngang = np.linspace(0.04, 0.96, 60)
+            khap = np.zeros(N)
+            for z in range(N):
+                p0 = trai[z] + (phai[z] - trai[z]) * ngang[:, None]
+                ok = (p0 > 3).all(1) & (p0 < [rong - 4, cao - 4]).all(1)
+                for k in che:
+                    ok &= np.array([cv2.pointPolygonTest(k, (float(x), float(y)), False) < 0 for x, y in p0])
+                if ok.sum() >= 15:
+                    khap[z] = np.percentile(van[p0[ok, 1].astype(int), p0[ok, 0].astype(int)], 20)
+            co_van = (np.min(le, axis=0) > 0.07) & (khap > 0.05)
+            co_van = cv2.morphologyEx(co_van.astype(np.uint8).reshape(-1, 1), cv2.MORPH_CLOSE, np.ones((9, 1), np.uint8)).ravel()
+            co_van = cv2.morphologyEx(co_van.reshape(-1, 1), cv2.MORPH_OPEN, np.ones((7, 1), np.uint8)).ravel()
+            if not co_van.any() or co_van.mean() > 0.6:
+                continue
+            bien = np.diff(np.r_[1, co_van, 1].astype(int))
+            dau, cuoi = np.nonzero(bien == -1)[0], np.nonzero(bien == 1)[0]
+            if not len(dau):
+                continue
+            z = int(np.argmax(cuoi - dau))
+            v0, v1 = dau[z] / N, cuoi[z] / N
+            if v1 - v0 < 0.35 or v1 - v0 > 0.97:
+                continue
+
+            def _mep(vt: float, huong: int) -> tuple[np.ndarray, np.ndarray]:
+                """Hai đầu cạnh mới quanh vị trí vt: chỗ phía trong sáng và phẳng, phía ngoài tối/có vân."""
+                tot = (-1e9, vt, vt)
+                s_ = np.linspace(0.05, 0.95, 60)[:, None]
+                for e0 in np.arange(-0.07, 0.071, 0.01):
+                    for e1 in np.arange(-0.07, 0.071, 0.01):
+                        p, r = a + (d - a) * (vt + e0), b + (c - b) * (vt + e1)
+                        dt = p + (r - p) * s_
+                        ph = (d - a) / max(1e-6, float(np.hypot(*(d - a)))) * huong  # hướng ra ngoài
+                        trong, ngoai = dt - ph * 5, dt + ph * 5
+                        ok = (np.minimum(trong, ngoai) > 3).all(1) & (np.maximum(trong, ngoai) < [rong - 4, cao - 4]).all(1)
+                        ok &= np.array([all(cv2.pointPolygonTest(k, (float(x), float(y)), False) < 0 for k in che) for x, y in dt])
+                        if ok.sum() < 15:
+                            continue
+                        g = lambda m, w: m[w[ok, 1].astype(int), w[ok, 0].astype(int)]  # noqa: E731
+                        diem = float(np.clip(g(tb, trong) - g(tb, ngoai), -20, 40).mean()
+                                     + 200 * np.clip(g(van, ngoai) - g(van, trong), -0.1, 0.1).mean())
+                        diem -= 10 * (abs(e0) + abs(e1))
+                        if diem > tot[0]:
+                            tot = (diem, vt + e0, vt + e1)
+                return a + (d - a) * tot[1], b + (c - b) * tot[2]
+
+            a2, b2 = _mep(v0, -1) if v0 > 0.03 else (a, b)
+            d2, c2 = _mep(v1, 1) if v1 < 0.97 else (d, c)
+            q = np.array([a2, b2, c2, d2]) if truc == 0 else np.array([b2, c2, d2, a2])
+            doi = True
+        if not doi or not cv2.isContourConvex(q.astype(np.float32).reshape(-1, 1, 2)):
+            continue
+        m = np.zeros((cao, rong), np.uint8)
+        cv2.fillPoly(m, [np.round(q).astype(np.int32)], 255)
+        for k in che:
+            cv2.fillPoly(m, [np.round(k).astype(np.int32)], 0)
+        cac_bao, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        thay_dg = t.vung_thay
+        if t.bi_che and cac_bao:
+            dg = cv2.approxPolyDP(max(cac_bao, key=cv2.contourArea), 1.5, True).reshape(-1, 2)
+            thay_dg = [[round(float(x * sx), 2), round(float(y * sy), 2)] for x, y in dg]
+        kq[i] = replace(t, bon_goc=[[round(float(x * sx), 2), round(float(y * sy), 2)] for x, y in q], vung_thay=thay_dg,
+                        ti_le_dien_tich=round(cv2.contourArea(q.astype(np.float32)) / float(cao * rong), 4))
+    return kq
+
+
+def _sua_canh_khuat(anh_bgr: np.ndarray, ds: list) -> list:
+    """Tờ dưới có một cạnh chui dưới tờ trên: cạnh đó không nhìn thấy nên hay bị đặt chéo, cắt mất chữ. Đặt lại theo
+    phối cảnh của tờ trên (hai tờ cùng nằm trên mặt bàn): vuông góc với hai cạnh kề, vừa đủ để ôm hết phần nhìn thấy."""
+    if len(ds) < 2:
+        return ds
+    from dataclasses import replace
+
+    nho, sx, sy = thu_nho_anh_de_tim_goc(anh_bgr, CHIEU_CAO_NHIEU_TL)
+    cao, rong = nho.shape[:2]
+    xam = cv2.cvtColor(nho, cv2.COLOR_BGR2GRAY)
+    grad: list[np.ndarray] = []
+    for a in (cv2.GaussianBlur(cv2.morphologyEx(xam, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)), (5, 5), 0),
+              cv2.GaussianBlur(xam, (3, 3), 0)):
+        grad += [cv2.Sobel(a, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(a, cv2.CV_32F, 0, 1, ksize=3)]
+
+    def _bam(p: np.ndarray, r: np.ndarray) -> float:
+        dai = float(np.hypot(*(r - p)))
+        if dai < 5:
+            return 0.0
+        phap = np.array([-(r - p)[1], (r - p)[0]]) / dai
+        d = p + (r - p) * np.linspace(0.05, 0.95, max(10, int(dai / 3)))[:, None]
+        d = d[(d[:, 0] > 4) & (d[:, 1] > 4) & (d[:, 0] < rong - 5) & (d[:, 1] < cao - 5)]
+        if len(d) < 8:
+            return 1.0  # cạnh ngoài ảnh: không xét
+        return float((_diem_co_mep(d, phap, grad[0], grad[1], rong, cao)
+                      | _diem_co_mep(d, phap, grad[2], grad[3], rong, cao)).mean())
+
+    def _duong(p: np.ndarray, r: np.ndarray) -> tuple:
+        return _duong_qua_diem(float(np.arctan2(*(r - p)[::-1]) % np.pi), p)
+
+    def _doi(z, m) -> np.ndarray:
+        return cv2.perspectiveTransform(np.asarray(z, np.float64).reshape(-1, 1, 2), m).reshape(-1, 2)
+
+    kq = list(ds)
+    khung = [np.asarray(t.bon_goc, np.float64) / [sx, sy] for t in ds]
+    for iu in range(len(ds)):
+        u = khung[iu]
+        bam = [_bam(u[j], u[(j + 1) % 4]) for j in range(4)]
+        j = int(np.argmin(bam))
+        if bam[j] >= 0.5 or min(bam[z] for z in range(4) if z != j) < 0.6:
+            continue
+        for it in range(len(ds)):
+            t = khung[it]
+            if it == iu or ds[it].bi_che:
+                continue
+            # tờ trên: mọi cạnh đều thấy mép; riêng cạnh nằm trên tờ kia (trắng trên trắng) được phép mờ hơn
+            bam_t = sorted(_bam(t[z], t[(z + 1) % 4]) for z in range(4))
+            if bam_t[1] < 0.6 or bam_t[0] < max(0.3, bam[j] + 0.1):
+                continue
+            # hai cạnh kề của cạnh khuất phải đâm vào tờ trên
+            dau, cuoi = u[j], u[(j + 1) % 4]
+            xa_dau, xa_cuoi = u[(j - 1) % 4], u[(j + 2) % 4]
+            cham = []
+            for goc_gan, goc_xa in ((dau, xa_dau), (cuoi, xa_cuoi)):
+                v = goc_gan - goc_xa
+                for he in np.linspace(0.3, 2.0, 171):
+                    x = goc_xa + v * he
+                    if cv2.pointPolygonTest(t.astype(np.float32).reshape(-1, 1, 2), (float(x[0]), float(x[1])), False) >= 0:
+                        cham.append(x)
+                        break
+            if len(cham) < 2:
+                continue
+            ngang = np.hypot(*(t[1] - t[0])) + np.hypot(*(t[2] - t[3]))
+            doc = np.hypot(*(t[3] - t[0])) + np.hypot(*(t[2] - t[1]))
+            w, h = (1000.0, 1414.0) if doc >= ngang else (1414.0, 1000.0)
+            H = cv2.getPerspectiveTransform(t.astype(np.float32), np.float32([[0, 0], [w, 0], [w, h], [0, h]]))
+            f = _doi([xa_dau, xa_cuoi, cham[0], cham[1]], H)
+            if not np.isfinite(f).all() or np.abs(f).max() > 12000:
+                continue
+            truc = (f[2] - f[0]) / max(1e-6, np.hypot(*(f[2] - f[0]))) + (f[3] - f[1]) / max(1e-6, np.hypot(*(f[3] - f[1])))
+            truc /= max(1e-6, float(np.hypot(*truc)))
+            vt = max(float(f[2] @ truc), float(f[3] @ truc)) + 15.0
+            vuong = np.array([-truc[1], truc[0]])
+            hai = _doi([truc * vt, truc * vt + vuong * 300.0], np.linalg.inv(H))
+            moi_canh = _duong(hai[0], hai[1])
+            x1, x2 = _giao_diem(moi_canh, _duong(xa_dau, dau)), _giao_diem(moi_canh, _duong(xa_cuoi, cuoi))
+            if x1 is None or x2 is None:
+                continue
+            moi = u.copy()
+            moi[j], moi[(j + 1) % 4] = x1, x2
+            ty = cv2.contourArea(moi.astype(np.float32)) / max(1.0, cv2.contourArea(u.astype(np.float32)))
+            if not cv2.isContourConvex(moi.astype(np.float32).reshape(-1, 1, 2)) or not 0.7 <= ty <= 1.8 \
+                    or not all(50.0 <= g <= 130.0 for g in tinh_4_goc_noi(moi)):
+                continue
+            m = np.zeros((cao, rong), np.uint8)
+            cv2.fillPoly(m, [np.round(moi).astype(np.int32)], 255)
+            cv2.fillPoly(m, [np.round(t).astype(np.int32)], 0)
+            cac_bao, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if not cac_bao:
+                continue
+            thay = cv2.approxPolyDP(max(cac_bao, key=cv2.contourArea), 1.5, True).reshape(-1, 2)
+            kq[iu] = replace(
+                ds[iu], bon_goc=[[round(float(x * sx), 2), round(float(y * sy), 2)] for x, y in moi],
+                bi_che=True, chong_tai_lieu_khac=True, do_tin_cay=min(ds[iu].do_tin_cay, 0.7),
+                vung_thay=[[round(float(x * sx), 2), round(float(y * sy), 2)] for x, y in thay])
+            kq[it] = replace(kq[it], chong_tai_lieu_khac=True)
+            break
+    return kq
+
+
+NGUONG_VET_MEP_CHUNG = 2.0  # mức xám trung bình: tờ trên sáng hơn vệt bóng sát mép nó ít nhất chừng này
+
+
+def _tach_hai_to_dinh_nhau(anh_bgr: np.ndarray) -> list:
+    """Hai tờ trắng đè lên nhau, mép chung gần như không có độ chênh sáng: tách dựa vào đường bao của cả khối.
+
+    Chỗ mép hai tờ cắt nhau, đường bao khối bị LÕM vào. Mép chung là một đường thẳng đi qua điểm lõm đó; hướng của nó
+    dò theo vệt bóng mảnh (phía tờ trên sáng hơn). Ba cạnh còn lại của tờ trên và các cạnh của tờ dưới là mép thật
+    trên đường bao. Trả [tờ trên, tờ dưới], hoặc [] nếu không đủ chắc.
+    """
+    nho, sx, sy = thu_nho_anh_de_tim_goc(anh_bgr, CHIEU_CAO_NHIEU_TL)
+    cao, rong = nho.shape[:2]
+    md, dien_tich = min(cao, rong), float(cao * rong)
+    xam = cv2.cvtColor(nho, cv2.COLOR_BGR2GRAY)
+    k5 = np.ones((5, 5), np.uint8)
+    gan = cv2.GaussianBlur(xam, (3, 3), 0).astype(np.float32)
+    grad: list[np.ndarray] = []
+    for a in (cv2.GaussianBlur(cv2.morphologyEx(xam, cv2.MORPH_CLOSE, k5), (5, 5), 0).astype(np.float32), gan):
+        grad += [cv2.Sobel(a, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(a, cv2.CV_32F, 0, 1, ksize=3)]
+    khong_co = np.zeros((cao, rong), bool)
+
+    def _lech(a: float, b: float) -> float:
+        d = abs(a - b) % np.pi
+        return min(d, np.pi - d)
+
+    def _phap(th: float) -> np.ndarray:
+        return np.array([-np.sin(th), np.cos(th)])
+
+    def _vet(p: np.ndarray, r: np.ndarray, tam: np.ndarray) -> float:
+        """Độ rõ của vệt mép chung trên đoạn p-r (chỉ phần trong ảnh): phía tờ trên sáng hơn phía ngoài, đều suốt đoạn."""
+        dai = float(np.hypot(*(r - p)))
+        phap = np.array([-(r - p)[1], (r - p)[0]]) / max(dai, 1e-6)
+        if np.dot(tam - (p + r) / 2, phap) < 0:
+            phap = -phap
+        d = p + (r - p) * np.linspace(0.03, 0.97, max(20, int(dai / 2)))[:, None]
+        d = d[(d[:, 0] > 5) & (d[:, 1] > 5) & (d[:, 0] < rong - 6) & (d[:, 1] < cao - 6)]
+        if len(d) * 2 < 0.12 * md:
+            return -1.0
+
+        def _lay(o: float) -> np.ndarray:
+            z = np.round(d + phap * o).astype(int)
+            return gan[z[:, 1], z[:, 0]]
+
+        chenh = np.clip(np.maximum(_lay(2), _lay(3)) - np.minimum(_lay(-1), _lay(0)), -8.0, 8.0)
+        # lấy phần tư đoạn kém nhất làm trọng số: vệt thật chạy suốt, còn chữ chỉ tối từng chỗ
+        return float(0.5 * chenh.mean() + 0.5 * min(x.mean() for x in np.array_split(chenh, 4)))
+
+    tot: tuple | None = None
+    for mat_na in _cac_mat_na_tach_nen(nho):
+        k = max(5, int(0.012 * md)) | 1
+        dem = cv2.copyMakeBorder(mat_na, k, k, k, k, cv2.BORDER_REPLICATE)
+        sach = cv2.morphologyEx(dem, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))[k:-k, k:-k]
+        cac_bao, _ = cv2.findContours(sach, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        if not cac_bao:
+            continue
+        bao = max(cac_bao, key=cv2.contourArea)
+        if cv2.contourArea(bao) < 0.2 * dien_tich:
+            continue
+        khoi = np.zeros((cao, rong), np.uint8)
+        cv2.drawContours(khoi, [bao], -1, 255, -1)
+        mep = _mep_that_tu_duong_bao(bao, khong_co, rong, cao, tuple(grad))
+        mep = sorted(mep, key=lambda m: -m[2])[:8]
+        if len(mep) < 4:
+            continue
+        # điểm lõm của đường bao (không nằm trên viền ảnh)
+        dg = cv2.approxPolyDP(bao, max(2.5, 0.005 * md), True).reshape(-1, 2).astype(np.float64)
+        chieu = np.sign(cv2.contourArea(dg.astype(np.float32), True))
+        lom = []
+        for i in range(len(dg)):
+            u, v = dg[i] - dg[i - 1], dg[(i + 1) % len(dg)] - dg[i]
+            xoay = float(np.degrees(np.arctan2(u[0] * v[1] - u[1] * v[0], u @ v))) * chieu
+            x, y = dg[i]
+            if xoay < -12 and 6 < x < rong - 7 and 6 < y < cao - 7:
+                lom.append(dg[i])
+        if not lom:
+            continue
+
+        for a in mep:
+            for b in mep:
+                if a is b or _lech(a[0], b[0]) > np.radians(GOC_LECH_CAP_DOI_DIEN):
+                    continue
+                for d in mep:
+                    if d is a or d is b or _lech(d[0], a[0]) < np.radians(55) or _lech(d[0], b[0]) < np.radians(55):
+                        continue
+                    for n in lom:
+                        if abs(float(_phap(a[0]) @ n) - a[1]) > 0.03 * md:
+                            continue  # điểm lõm phải nằm ở đầu một cạnh của tờ trên
+                        if abs(float(_phap(d[0]) @ n) - d[1]) < 0.15 * md:
+                            continue
+                        x1, x2 = _giao_diem(a, d), _giao_diem(b, d)
+                        if x1 is None or x2 is None or np.hypot(*(x1 - x2)) < 0.15 * md:
+                            continue
+                        for goc in np.radians(np.arange(-30, 30.1, 1.0)):
+                            chung = _duong_qua_diem((d[0] + goc) % np.pi, n)
+                            y1, y2 = _giao_diem(a, chung), _giao_diem(b, chung)
+                            if y1 is None or y2 is None:
+                                continue
+                            tg = np.array([x1, y1, y2, x2])
+                            if (np.abs(tg - [rong / 2, cao / 2]) > [0.9 * rong, 0.9 * cao]).any() \
+                                    or not cv2.isContourConvex(tg.astype(np.float32).reshape(-1, 1, 2)):
+                                continue
+                            if not all(60.0 <= g <= 120.0 for g in tinh_4_goc_noi(tg)):
+                                continue
+                            vet = _vet(y1, y2, tg.mean(axis=0))
+                            if vet < NGUONG_VET_MEP_CHUNG or (tot is not None and vet <= tot[0]):
+                                continue
+                            tren = np.zeros((cao, rong), np.uint8)
+                            cv2.fillPoly(tren, [np.round(tg).astype(np.int32)], 255)
+                            dt_tren = cv2.countNonZero(tren)
+                            # tờ trên phải toàn là giấy, và phần còn lại của khối phải đủ lớn để là một tờ
+                            if dt_tren < 0.08 * dien_tich or cv2.countNonZero(cv2.bitwise_and(tren, khoi)) < 0.96 * dt_tren:
+                                continue
+                            _, canh, trong = _do_bam_canh_chi_tiet(tg, tuple(grad), khoi, rong, cao)
+                            if sorted(canh)[1] < 0.6:
+                                continue  # ba cạnh kia phải là mép thật
+                            con = cv2.bitwise_and(khoi, cv2.bitwise_not(cv2.dilate(tren, k5, iterations=2)))
+                            con = cv2.morphologyEx(con, cv2.MORPH_OPEN, np.ones((11, 11), np.uint8))
+                            so, nhan, tk, _ = cv2.connectedComponentsWithStats(con, connectivity=8)
+                            if so < 2:
+                                continue
+                            i = 1 + int(np.argmax(tk[1:, cv2.CC_STAT_AREA]))
+                            if tk[i, cv2.CC_STAT_AREA] < 0.05 * dien_tich:
+                                continue
+                            tot = (vet, sap_xep_4_goc(tg).astype(np.float64), tren, (nhan == i).astype(np.uint8) * 255, khoi, canh)
+        if tot is not None:
+            break
+    if tot is None:
+        return []
+    vet, tg, tren, vung, khoi, canh = tot
+    duoi = _to_duoi_cung_mat_phang(vung, tren, tg, tuple(grad), rong, cao) \
+        or _hoan_thien_to_bi_che(vung, [], tuple(grad), khoi, tren, rong, cao)
+    if duoi is None:
+        return []
+    tg_d, _, bam_d = duoi
+    m_duoi = np.zeros((cao, rong), np.uint8)
+    cv2.fillPoly(m_duoi, [np.round(tg_d).astype(np.int32)], 255)
+    # hai khung phải giải thích gần trọn khối giấy
+    if cv2.countNonZero(cv2.bitwise_and(khoi, cv2.bitwise_or(tren, m_duoi))) < 0.94 * cv2.countNonZero(khoi):
+        return []
+    thay = cv2.bitwise_and(m_duoi, cv2.bitwise_not(tren))
+    cac_bao, _ = cv2.findContours(thay, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cac_bao:
+        return []
+    vung_thay = cv2.approxPolyDP(max(cac_bao, key=cv2.contourArea), 1.5, True).reshape(-1, 2).astype(np.float64)
+
+    def _goc(q: np.ndarray) -> list[list[float]]:
+        return [[round(float(x * sx), 2), round(float(y * sy), 2)] for x, y in q]
+
+    def _cham(q: np.ndarray) -> bool:
+        return bool(((q <= 3) | (q >= np.array([rong - 4, cao - 4]))).any())
+
+    kq = [
+        TaiLieuPhatHien(_goc(tg), round(cv2.contourArea(tg.astype(np.float32)) / dien_tich, 4),
+                        round(float(np.mean(canh)), 3), 0.95, 0.7, _cham(tg), chong_tai_lieu_khac=True),
+        TaiLieuPhatHien(_goc(tg_d), round(cv2.contourArea(tg_d.astype(np.float32)) / dien_tich, 4),
+                        round(float(bam_d), 3), 1.0, 0.6, _cham(tg_d), chong_tai_lieu_khac=True, bi_che=True,
+                        vung_thay=_goc(vung_thay)),
+    ]
+    return sorted(kq, key=lambda t: np.mean([p[1] for p in t.bon_goc]))
+
+
+def _dac_trung_mep(nho):
+    """Ảnh Lab (đơn vị thật) và độ lệch chuẩn cục bộ, dùng để kiểm hai bên một cạnh."""
+    lab = cv2.cvtColor(cv2.GaussianBlur(nho, (3, 3), 0).astype(np.float32) / 255, cv2.COLOR_BGR2LAB)
+    xam = cv2.cvtColor(nho, cv2.COLOR_BGR2GRAY)
+    # lớp 0: ảnh gốc; lớp 1: đã xóa nét mảnh, để dòng kẻ vở chạy ra tận mép không làm mặt giấy bị coi là "có vân"
+    lop = []
+    for x in (xam, cv2.morphologyEx(xam, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))):
+        x = x.astype(np.float32)
+        tb = cv2.blur(x, (5, 5))
+        lop.append(np.sqrt(np.maximum(cv2.blur(x * x, (5, 5)) - tb * tb, 0)))
+    return lab, np.dstack(lop)
+
+
+def _bang_chung_mep(diem, phap, lab, lech, nguong=5.0):
+    """Bằng chứng "đây là mép giấy, giấy nằm phía +phap" tại từng điểm, 0..1.
+
+    Mép giấy khác dòng chữ, đường kẻ bảng, vân gỗ ở chỗ: màu hai bên KHÁC nhau ngay sát đường và phía giấy phẳng.
+    Khe giữa hai tờ trắng chồng nhau (hai bên cùng màu, giữa là vệt tối) chỉ được tính một nửa, vì đường kẻ cũng vậy.
+    """
+    cao, rong = lech.shape[:2]
+
+    def lay(o, m):
+        p = np.round(diem + phap * o).astype(int)
+        return m[np.clip(p[:, 1], 0, cao - 1), np.clip(p[:, 0], 0, rong - 1)]
+
+    trong = np.median([lay(o, lab) for o in (4, 6, 8, 10)], axis=0)
+    ngoai = np.median([lay(-o, lab) for o in (4, 6, 8, 10)], axis=0)
+    buoc = np.linalg.norm(trong - ngoai, axis=1)
+    sat = np.linalg.norm(np.median([lay(o, lab) for o in (2, 3)], axis=0)
+                         - np.median([lay(-o, lab) for o in (2, 3)], axis=0), axis=1)
+    phang, phang_xoa_net = (np.median([lay(o, lech) for o in (5, 8)], axis=0) < 6).T
+    # giấy hầu như luôn sáng hơn nền; phía "giấy" mà tối hơn thì nhiều khả năng đang đứng ngoài tờ giấy nhìn vào
+    co_buoc = np.where(trong[:, 0] < ngoai[:, 0] - 6, 0.85, 1.0)
+    vet = np.min([lay(o, lab)[:, 0] for o in (-2, -1, 0, 1, 2)], axis=0)
+    khe = np.minimum(trong[:, 0], ngoai[:, 0]) - vet
+    diem_buoc = np.where((phang | (phang_xoa_net & (buoc > 5))) & (buoc > nguong) & (sat > 0.45 * buoc), co_buoc, 0.0)
+    diem_khe = np.where(phang & (khe > 0.4 * nguong) & (buoc < 8), 0.5 if nguong > 4 else 0.8, 0.0)
+    return np.maximum(diem_buoc, diem_khe)
+
+
+def _duong_ung_vien(nho, toi_da=44):
+    """Các đường thẳng (theta, rho) có thể là mép giấy, gom từ đoạn LSD trên vài phiên bản của ảnh."""
+    cao, rong = nho.shape[:2]
+    md = min(cao, rong)
+    xam = cv2.cvtColor(nho, cv2.COLOR_BGR2GRAY)
+    lab = cv2.cvtColor(nho, cv2.COLOR_BGR2LAB)
+    k = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9))
+    nguon = [xam, cv2.medianBlur(cv2.morphologyEx(xam, cv2.MORPH_CLOSE, k), 5),
+             cv2.medianBlur(cv2.convertScaleAbs(lab[..., 2], alpha=2, beta=-128), 5)]
+    lsd = cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD)
+    doan = []
+    for a in nguon:
+        s = lsd.detect(a)[0]
+        if s is not None:
+            s = s.reshape(-1, 4)
+            doan.append(s[np.hypot(s[:, 2] - s[:, 0], s[:, 3] - s[:, 1]) > 0.045 * md])
+    if not doan or not sum(map(len, doan)):
+        return []
+    s = np.concatenate(doan).astype(np.float64)
+    dai = np.hypot(s[:, 2] - s[:, 0], s[:, 3] - s[:, 1])
+    tt = np.argsort(-dai)[:900]
+    s, dai = s[tt], dai[tt]
+    goc = np.arctan2(s[:, 3] - s[:, 1], s[:, 2] - s[:, 0])
+    con = np.ones(len(s), bool)
+    ra = []
+    for i in range(len(s)):
+        if not con[i]:
+            continue
+        g, p = goc[i], s[i, :2]
+        chon = np.zeros(len(s), bool)
+        for _ in range(3):
+            n = np.array([-np.sin(g), np.cos(g)])
+            lg = np.abs((goc - g + np.pi / 2) % np.pi - np.pi / 2)
+            kc = np.maximum(np.abs((s[:, :2] - p) @ n), np.abs((s[:, 2:] - p) @ n))
+            chon = con & (lg < np.radians(2.5)) & (kc < 3.0)
+            chon[i] = True
+            pts, tr = np.concatenate([s[chon, :2], s[chon, 2:]]), np.tile(dai[chon], 2)
+            p = np.average(pts, axis=0, weights=tr)
+            u, _, _ = np.linalg.svd(((pts - p) * tr[:, None]).T @ (pts - p))
+            g = np.arctan2(u[1, 0], u[0, 0])
+        con &= ~chon
+        ra.append((g % np.pi, p, float(dai[chon].sum())))
+    ra.sort(key=lambda d: -d[2])
+    return ra[:4 * toi_da]
+
+
+def _bang_chung_mep_cong(diem, phap, lab, lech, nguong=5.0):
+    """Như _bang_chung_mep nhưng mép được lượn vài điểm ảnh quanh đường thẳng (giấy cong, quăn mép)."""
+    ra = _bang_chung_mep(diem, phap, lab, lech, nguong)
+    for o, he in ((3, 0.95), (6, 0.85)):
+        for dau in (1, -1):
+            thieu = ra < he
+            if thieu.any():
+                ra[thieu] = np.maximum(ra[thieu], he * _bang_chung_mep(diem[thieu] + phap * o * dau, phap, lab, lech, nguong))
+    return ra
+
+
+def _ho_so_duong(g, p, lab, lech, nguong=5.0, buoc=4.0):
+    """Lấy mẫu dọc cả đường trong ảnh; trả gốc p, hướng u, pháp n, mốc t, bằng chứng phía +n và phía -n."""
+    cao, rong = lech.shape[:2]
+    u, n = np.array([np.cos(g), np.sin(g)]), np.array([-np.sin(g), np.cos(g)])
+    p = np.asarray(p) - u * (np.asarray(p) @ u)  # chân đường vuông góc từ gốc tọa độ
+    t = np.arange(-2 * max(cao, rong), 2 * max(cao, rong), buoc)
+    d = p + u * t[:, None]
+    ok = ((d > 6) & (d < [rong - 7, cao - 7])).all(axis=1)
+    t, d = t[ok], d[ok]
+    if len(t) < 8:
+        return None
+    return p, u, n, t, d, _bang_chung_mep(d, n, lab, lech, nguong), _bang_chung_mep(d, -n, lab, lech, nguong)
+
+
+def _ghep_tu_giac(hs, che, rong, cao, md, nguong_tb, nguong_nho):
+    """Ghép 4 đường thành tứ giác, chấm mỗi cạnh = tỉ lệ bằng chứng trên phần cạnh nằm trong ảnh và không bị che."""
+    N = len(hs)
+    P = np.array([h[0] for h in hs]); U = np.array([h[1] for h in hs]); NN = np.array([h[2] for h in hs])
+    R = np.einsum('ij,ij->i', P, NN)
+    goc = np.arctan2(U[:, 1], U[:, 0])
+    ao = np.array([h[3] is None for h in hs])
+    tam = np.array([rong / 2, cao / 2])
+    # cặp cạnh đối: phía +n của đường này hướng về đường kia
+    cap = []
+    for i in range(N):
+        for j in range(i + 1, N):
+            lg = abs((goc[i] - goc[j] + np.pi / 2) % np.pi - np.pi / 2)
+            if lg > np.radians(24) or (ao[i] and ao[j]):
+                continue
+            # khoảng cách đo tại điểm gần tâm ảnh nhất của đường i
+            q = tam - NN[i] * (tam @ NN[i] - R[i])
+            d = q @ NN[j] - R[j]
+            if abs(d) < 0.14 * md:
+                continue
+            q2 = tam - NN[j] * (tam @ NN[j] - R[j])
+            cap.append((i, j, 1 if q2 @ NN[i] - R[i] > 0 else -1, 1 if d > 0 else -1, goc[i]))
+    if len(cap) < 2:
+        return []
+    cap = np.array(cap)
+    A, B = np.triu_indices(len(cap), 1)
+    lg = np.abs((cap[A, 4] - cap[B, 4] + np.pi / 2) % np.pi - np.pi / 2)
+    ok = lg > np.radians(58)
+    A, B = A[ok], B[ok]
+    if len(A) == 0:
+        return []
+    i, j, k, l = [cap[x, y].astype(int) for x, y in ((A, 0), (A, 1), (B, 0), (B, 1))]
+    si, sj, sk, sl = [cap[x, y].astype(int) for x, y in ((A, 2), (A, 3), (B, 2), (B, 3))]
+    ok = (ao[i].astype(int) + ao[j] + ao[k] + ao[l]) <= 2
+    ok &= (i != k) & (i != l) & (j != k) & (j != l)
+    i, j, k, l, si, sj, sk, sl = [v[ok] for v in (i, j, k, l, si, sj, sk, sl)]
+
+    def giao(a, b):
+        det = NN[a, 0] * NN[b, 1] - NN[a, 1] * NN[b, 0]
+        return np.stack([(R[a] * NN[b, 1] - R[b] * NN[a, 1]) / det, (NN[a, 0] * R[b] - NN[b, 0] * R[a]) / det], 1)
+
+    Q = np.stack([giao(i, k), giao(k, j), giao(j, l), giao(l, i)], 1)  # cạnh: i(3,0) k(0,1) j(1,2) l(2,3)
+    m = 0.6 * max(rong, cao)
+    ok = ((Q > -m) & (Q < [rong + m, cao + m])).all(axis=(1, 2))
+    e = np.roll(Q, -1, 1) - Q
+    ch = e[:, :, 0] * np.roll(e, -1, 1)[:, :, 1] - e[:, :, 1] * np.roll(e, -1, 1)[:, :, 0]
+    ok &= (ch > 0).all(1) | (ch < 0).all(1)
+    L = np.linalg.norm(e, axis=2)
+    ok &= L.min(1) > 0.13 * md
+    # hai cạnh đối không chênh nhau quá mức phối cảnh thường gặp; tỉ lệ khung hợp lý
+    ok &= (np.maximum(L[:, 0], L[:, 2]) < 1.7 * np.minimum(L[:, 0], L[:, 2])) & (np.maximum(L[:, 1], L[:, 3]) < 1.7 * np.minimum(L[:, 1], L[:, 3]))
+    tl = (L[:, 0] + L[:, 2]) / (L[:, 1] + L[:, 3])
+    ok &= (tl < 3.2) & (tl > 1 / 3.2)
+    i, j, k, l, si, sj, sk, sl, Q, L = [v[ok] for v in (i, j, k, l, si, sj, sk, sl, Q, L)]
+    if len(i) == 0:
+        return []
+    # tích lũy bằng chứng dọc từng đường rồi tra theo hai đầu cạnh
+    cut = np.zeros(len(i), int)
+    T = np.zeros((len(i), 4)); C = np.zeros((len(i), 4)); CA = np.zeros((len(i), 4))
+    moc = {}
+    for c, h in enumerate(hs):
+        if ao[c]:
+            continue
+        thay = ~che[c]
+        moc[c] = (h[3], np.r_[0, np.cumsum(h[5] * thay)], np.r_[0, np.cumsum(h[6] * thay)], np.r_[0, np.cumsum(thay)],
+                  np.arange(len(thay) + 1))
+    for cot, (dg, dau, a, b) in enumerate(((i, si, 3, 0), (k, sk, 0, 1), (j, sj, 1, 2), (l, sl, 2, 3))):
+        for c in np.unique(dg):
+            if ao[c]:
+                continue
+            w = np.where(dg == c)[0]
+            t, c1, c2, cn, ca = moc[c]
+            x, y = (Q[w, a] - P[c]) @ U[c], (Q[w, b] - P[c]) @ U[c]
+            le = 0.02 * np.abs(x - y)
+            x, y = np.searchsorted(t, np.minimum(x, y) + le), np.searchsorted(t, np.maximum(x, y) - le)
+            T[w, cot] = np.where(dau[w] > 0, c1[y] - c1[x], c2[y] - c2[x])
+            C[w, cot] = cn[y] - cn[x]
+            CA[w, cot] = ca[y] - ca[x]
+            # mép thật thì rõ tới tận góc; đường kéo dài quá góc giấy thì đoạn cuối chỉ còn nền
+            cs = np.where(dau[w] > 0, 0, 1)
+            cc = np.stack([c1, c2])
+            v = np.maximum(3, ((y - x) * 0.12).astype(int))
+            for s, e in ((x, np.minimum(x + v, y)), (np.maximum(y - v, x), y)):
+                nd = cn[e] - cn[s]
+                cut[w] += (nd >= 3) & ((cc[cs, e] - cc[cs, s]) < 0.4 * nd)
+    dem = np.maximum(C, 1)
+    ti = T / dem
+    co = C >= 8
+    # ít nhất 2 cạnh kề (hoặc 3 cạnh) thật sự nhìn thấy; cạnh nhìn thấy nào cũng phải đạt
+    du = (co & (C * 4 > 0.25 * L)).sum(1) >= 2
+    tb = T.sum(1) / np.maximum(C.sum(1), 1)
+    # một cạnh được phép bị che khoảng nửa (tay, điện thoại đè lên) nếu ba cạnh kia đều rõ
+    tix = np.sort(np.where(co, ti, 1), axis=1)
+    ok = du & ((tix[:, 0] >= nguong_nho) | ((tix[:, 0] >= 0.5) & (tix[:, 1] >= 0.88))) & (tb >= nguong_tb) & (C.sum(1) * 4 > 0.3 * L.sum(1))
+    so_ao = ao[i].astype(int) + ao[j] + ao[k] + ao[l]
+    # cạnh đối lệch nhau nhiều (khung xiên) thường là ghép nhầm một cạnh với bóng đổ hoặc mép vật khác
+    e = np.roll(Q, -1, 1) - Q
+    huong = np.arctan2(e[:, :, 1], e[:, :, 0])
+    lech_song = np.degrees(np.max(np.abs((huong[:, :2] - huong[:, 2:] + np.pi / 2) % np.pi - np.pi / 2), axis=1))
+    he_dang = np.clip(1 - np.maximum(0, lech_song - 6) / 25, 0.3, 1) * np.where(tix[:, 0] < nguong_nho, 0.75, 1.0)
+    return [(Q[w], tb[w], 0.65 ** int(so_ao[w]), 0.7 ** int(cut[w]) * he_dang[w], C[w], CA[w]) for w in np.where(ok)[0]]
+
+
+def _dien_tich_trong_anh(q, rong, cao):
+    dt, _ = cv2.intersectConvexConvex(np.float32(q), np.float32([[0, 0], [rong, 0], [rong, cao], [0, cao]]))
+    return float(dt)
+
+
+def _doan_tot_nhat(bc: np.ndarray, moc: float = 0.45) -> float:
+    """Đoạn liên tục có nhiều bằng chứng nhất trên một đường (cạnh ngắn mà rõ hơn đường dài mà lác đác)."""
+    c = np.r_[0.0, np.cumsum(bc - moc)]
+    return float((c - np.minimum.accumulate(c)).max())
+
+
+def _ban_do_giay_trang(nho: np.ndarray, lap_hinh: bool = True) -> np.ndarray:
+    """Mỗi điểm ảnh giống GIẤY TRẮNG tới đâu: 1 = đúng màu giấy, giảm dần nếu tối hơn (trong bóng), 0 = không phải.
+
+    "Màu giấy" lấy từ chính ảnh: vùng phẳng, sáng nhất và ít màu nhất. Nền gỗ, chăn, túi, bìa vở màu khác màu này;
+    sàn xi măng cùng màu xám nhưng tối hơn hẳn."""
+    dong = cv2.morphologyEx(nho, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))  # xóa nét chữ
+    lab = cv2.cvtColor(cv2.GaussianBlur(dong, (5, 5), 0).astype(np.float32) / 255, cv2.COLOR_BGR2LAB)
+    x = cv2.cvtColor(dong, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    tb = cv2.blur(x, (7, 7))
+    phang = np.sqrt(np.maximum(cv2.blur(x * x, (7, 7)) - tb * tb, 0)) < 5
+    dam = np.hypot(lab[..., 1], lab[..., 2])
+    chuan = phang & (dam < 30)
+    if chuan.mean() < 0.03:
+        return np.ones(nho.shape[:2], np.float32)
+    diem = lab[..., 0] - 0.8 * dam
+    # tách nhóm sáng (giấy) khỏi nhóm tối (nền xám phẳng) thay vì lấy theo tỉ lệ cố định: tờ giấy có thể rất nhỏ
+    v = np.clip(diem[chuan] * 2.5, 0, 255).astype(np.uint8).reshape(-1, 1)
+    nguong, _ = cv2.threshold(v, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    nguon = chuan & (diem * 2.5 > nguong)
+    if nguon.mean() < 0.02:
+        nguon = chuan
+    giay = np.median(lab[nguon], axis=0)
+    ti_le = lab[..., 0] / max(1.0, float(giay[0]))
+    lech_mau = np.hypot(lab[..., 1] - giay[1], lab[..., 2] - giay[2])
+    cung_mau = (lech_mau < 11) & (cv2.blur(phang.astype(np.float32), (9, 9)) > 0.45)
+    # vải sọc, lưới: xóa nét xong trông như giấy; trên giấy thật thì nét chữ chỉ chiếm phần nhỏ
+    goc = cv2.cvtColor(cv2.GaussianBlur(nho, (3, 3), 0), cv2.COLOR_BGR2GRAY).astype(np.float32)
+    nen = np.maximum(x, 1.0)
+    cung_mau &= cv2.blur((goc > 0.8 * nen).astype(np.float32), (31, 31)) > 0.6
+    ra = np.where(cung_mau, np.clip((ti_le - 0.45) / 0.35, 0.0, 1.0), 0.0).astype(np.float32)
+    if not lap_hinh:
+        return ra
+    # hình in trong trang: lỗ được giấy bao kín và nhỏ so với trang (bìa vở in kín hình thì lỗ chiếm gần hết)
+    m = cv2.morphologyEx((ra > 0.5).astype(np.uint8) * 255, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    bao, cap = cv2.findContours(m, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    for i, c in enumerate(bao):
+        cha = cap[0][i][3]
+        if cha >= 0 and cv2.contourArea(c) < 0.38 * cv2.contourArea(bao[cha]):
+            lo = np.zeros(m.shape, np.uint8)
+            cv2.drawContours(lo, [c], -1, 255, -1)
+            ra[(lo > 0) & (ra < 0.9)] = 0.9
+    return ra
+
+
+def _duong_tu_goc_lo_ra(ds_duong: list, che_rong: np.ndarray, lab, lech, nguong: float, toi_da: int = 10) -> list:
+    """Cạnh bên của tờ dưới có khi chỉ ló ra vài milimét, không đủ dài để dò được đường. Nhưng cạnh kề của nó kết thúc
+    đúng ở góc giấy: dựng đường qua điểm kết thúc đó, theo hướng của các cạnh khác."""
+    thay = []
+    for h in ds_duong[:toi_da]:
+        p = np.round(h[4]).astype(int)
+        th = che_rong[p[:, 1], p[:, 0]] == 0
+        for bc in (h[5], h[6]):
+            c = np.r_[0.0, np.cumsum(np.where(th, bc, 0.45) - 0.45)]
+            sau = int(np.argmax(c - np.minimum.accumulate(c)))
+            truoc = int(np.argmin(c[:sau + 1]))
+            if c[sau] - c[truoc] > 8:
+                thay.append((h, h[4][truoc], h[4][min(sau, len(h[4]) - 1)]))
+    ra, da_co = [], []
+    for h, a, b in thay:
+        for h2, _, _ in thay:
+            if abs(float(h[1] @ h2[1])) > 0.5:
+                continue
+            g = np.arctan2(h2[1][1], h2[1][0]) % np.pi
+            for d in (a, b):
+                if any(abs((g - g0 + np.pi / 2) % np.pi - np.pi / 2) < 0.03 and abs((d - d0) @ n0) < 5 for g0, d0, n0 in da_co):
+                    continue
+                da_co.append((g, d, np.array([-np.sin(g), np.cos(g)])))
+                hs = _ho_so_duong(g, d, lab, lech, nguong)
+                if hs is not None:
+                    ra.append(hs)
+    return ra[:36]
+
+
+def _tim_to_bang_mep(anh, cao_nho=900, nguong=5.0, can_giay=True, cong=False):
+    """Tìm các tờ giấy bằng cách kiểm từng cạnh. Trả [(tứ giác theo ảnh gốc, điểm, bi_che)], tờ nằm trên đứng trước."""
+    H, W = anh.shape[:2]
+    he = cao_nho / max(H, W)
+    nho = cv2.resize(anh, (int(round(W * he)), int(round(H * he))), interpolation=cv2.INTER_AREA if he < 1 else cv2.INTER_CUBIC)
+    cao, rong = nho.shape[:2]
+    md = min(cao, rong)
+    lab, lech = _dac_trung_mep(nho)
+    hs = []
+    for g, p, _ in _duong_ung_vien(nho):
+        h = _ho_so_duong(g, p, lab, lech, nguong)
+        if h is None:
+            continue
+        diem = max(_doan_tot_nhat(h[5]), _doan_tot_nhat(h[6])) * 4
+        if diem > 0.02 * md:
+            hs.append((diem, h))
+    hs.sort(key=lambda x: -x[0])
+    tat_ca = [h for _, h in hs]
+    if cong:  # chỉ tính lại các đường đáng kể (tốn thời gian)
+        tat_ca = [(*h[:5], _bang_chung_mep_cong(h[4], h[2], lab, lech, nguong), _bang_chung_mep_cong(h[4], -h[2], lab, lech, nguong))
+                  for h in tat_ca[:60]]
+    hs = tat_ca[:40]
+    if len(hs) < 2:
+        return []
+    # cạnh "ảo": tờ bị mép ảnh cắt thì cạnh nằm ngoài ảnh, dựng song song với các cạnh thấy được
+    goc_ao = []
+    for h in hs[:14]:
+        g = np.arctan2(h[1][1], h[1][0]) % np.pi
+        if all(abs((g - x + np.pi / 2) % np.pi - np.pi / 2) > np.radians(4) for x in goc_ao):
+            goc_ao.append(g)
+    dinh = np.float64([[0, 0], [rong, 0], [rong, cao], [0, cao]])
+    for g in goc_ao[:6]:
+        u, n = np.array([np.cos(g), np.sin(g)]), np.array([-np.sin(g), np.cos(g)])
+        for r in ((dinh @ n).min(), (dinh @ n).max()):
+            hs.append((n * r, u, n, None))
+    duong_ao = hs[min(40, len(tat_ca)):]
+    chon = []
+    mat = np.zeros((cao, rong), np.uint8)
+
+    def ngoai_sang_hon(q, trong_sang):
+        """Hình in trên trang: quanh khung vẫn là giấy, sáng hơn cả phần sáng bên trong khung."""
+        t = q.mean(0)
+        e = np.roll(q, -1, 0) - q
+        dem = tong = 0
+        for i in range(4):
+            n = np.array([-e[i][1], e[i][0]]) / max(1.0, np.linalg.norm(e[i]))
+            n = -n if n @ (t - q[i]) > 0 else n
+            d = q[i] + e[i] * np.linspace(0.05, 0.95, 40)[:, None] + n * 12
+            d = d[((d > 2) & (d < [rong - 3, cao - 3])).all(1)].astype(int)
+            if len(d) >= 10:
+                v = lab[d[:, 1], d[:, 0]]
+                tong += 1
+                dem += np.median(v[:, 0]) > trong_sang + 4 and np.median(np.hypot(v[:, 1], v[:, 2])) < 20
+        return tong >= 2 and dem >= max(2, tong - 1)
+
+    def mau(q):
+        m = np.zeros((cao, rong), np.uint8)
+        cv2.fillConvexPoly(m, np.round(q).astype(np.int32), 255)
+        m = cv2.bitwise_and(m, cv2.bitwise_not(mat))
+        if cv2.countNonZero(m) < 50:
+            return None
+        v = lab[m > 0][::7]
+        return np.percentile(v[:, 0], 70), np.median(np.hypot(v[:, 1], v[:, 2])), cv2.countNonZero(m)
+
+    sang_nhat = np.percentile(lab[..., 0], 95)
+    thu = 0.33
+    giay_trang = cv2.resize(_ban_do_giay_trang(nho), None, fx=thu, fy=thu, interpolation=cv2.INTER_AREA) if can_giay else None
+
+    def do_phu_giay(q, mat_nho):  # phần khung đang nhìn thấy là giấy trắng bao nhiêu
+        m = np.zeros(giay_trang.shape, np.uint8)
+        cv2.fillConvexPoly(m, np.round(q * thu).astype(np.int32), 255)
+        m[mat_nho > 0] = 0
+        return cv2.mean(giay_trang, m)[0] if cv2.countNonZero(m) > 20 else 0.0
+
+    for lan in range(8):
+        che_rong = cv2.dilate(mat, np.ones((13, 13), np.uint8))  # mép của tờ trên không phải mép của tờ dưới
+        if chon:  # tờ dưới: bỏ phần đã thuộc tờ trên rồi chọn lại đường, để cạnh ngắn còn ló ra cũng được xét
+            diem = []
+            for h in tat_ca:
+                p = np.round(h[4]).astype(int)
+                th = che_rong[p[:, 1], p[:, 0]] == 0
+                diem.append(max(_doan_tot_nhat(h[5][th]), _doan_tot_nhat(h[6][th])) if th.any() else 0.0)
+            hs = [tat_ca[c] for c in np.argsort(diem)[::-1][:40] if diem[c] * 4 > 0.03 * md]
+            hs = hs + _duong_tu_goc_lo_ra(hs, che_rong, lab, lech, nguong) + duong_ao
+        che = [None if h[3] is None else che_rong[np.round(h[4]).astype(int)[:, 1], np.round(h[4]).astype(int)[:, 0]] > 0 for h in hs]
+        uv = _ghep_tu_giac(hs, che, rong, cao, md, 0.8 if nguong > 3 else 0.68, 0.68 if nguong > 3 else 0.55)
+        if lan and not uv:
+            break
+        ds = []
+        for q, tb, he_ao, he_goc, C, CA in uv:
+            dt = _dien_tich_trong_anh(q, rong, cao)
+            if dt < 0.04 * cao * rong:
+                continue
+            ds.append((dt ** 0.5 * (1.0 if chon else he_ao) * he_goc * tb ** 8 * min(1, C.sum() * 4 / np.linalg.norm(np.roll(q, -1, 0) - q, axis=1).sum()), q, tb, C, CA, dt))
+        ds.sort(key=lambda x: -x[0])
+        if can_giay:
+            mat_nho = cv2.resize(mat, (giay_trang.shape[1], giay_trang.shape[0]), interpolation=cv2.INTER_NEAREST)
+            co_phu = [(d, do_phu_giay(d[1], mat_nho)) for d in ds[:500]]
+            ds = sorted([(d[0] * min(1.0, p / 0.92) ** 8, *d[1:]) for d, p in co_phu if p > 0.68], key=lambda x: -x[0])
+        duoc = None
+        for d in ds[:400]:
+            q = d[1]
+            giao = [cv2.intersectConvexConvex(np.float32(q), np.float32(c[0]))[0] for c in chon]
+            if any(g > 0.6 * min(_dien_tich_trong_anh(c[0], rong, cao), d[5]) for g, c in zip(giao, chon)):
+                continue
+            m = mau(q)
+            if m is None or m[2] < 0.35 * d[5] or m[0] < 0.55 * sang_nhat or m[1] > 70 or ngoai_sang_hon(q, m[0]):
+                continue
+            # tờ bị che: phải khuất thật (phần che nằm trong tờ trên), còn lại coi là tờ rời
+            khuat = bool(((d[4] - d[3]) > 0.4 * np.maximum(d[4], 1)).any())  # có cạnh chui dưới / nấp sát tờ trên
+            duoc = (q, d[2], bool(chon and (khuat or max(giao, default=0) > 0.01 * d[5])), d)
+            break
+        if duoc is None:
+            break
+        chon.append(duoc)
+        cv2.fillConvexPoly(mat, np.round(duoc[0]).astype(np.int32), 255)
+    if not chon and nguong > 3:  # giấy trắng trên bàn trắng: chênh lệch rất nhỏ, thử lại với ngưỡng thấp
+        return _tim_to_bang_mep(anh, cao_nho, 1.8, can_giay, cong)
+    ti = np.array([W / rong, H / cao])
+    return [(c[0] * ti, c[1], c[2]) for c in chon]
+
+
+def _be_mat_giay(anh_bgr: np.ndarray, q: np.ndarray) -> tuple[float, float]:
+    """(độ sáng phần giấy, tỉ lệ diện tích phẳng lì sau khi xóa nét chữ) bên trong khung."""
+    he = 900 / max(anh_bgr.shape[:2])
+    nho = cv2.resize(anh_bgr, None, fx=he, fy=he, interpolation=cv2.INTER_AREA if he < 1 else cv2.INTER_CUBIC)
+    lab, lech = _dac_trung_mep(nho)
+    m = np.zeros(nho.shape[:2], np.uint8)
+    q = np.asarray(q, np.float64) * he
+    cv2.fillConvexPoly(m, np.round(q.mean(0) + (q - q.mean(0)) * 0.93).astype(np.int32), 255)
+    if not m.any():
+        return 0.0, 0.0
+    return float(np.percentile(lab[..., 0][m > 0], 70)), float((lech[..., 1][m > 0] < 3).mean())
+
+
+def _mau_giua_khung(anh_bgr: np.ndarray, q: np.ndarray) -> np.ndarray:
+    """Sắc màu (a, b của Lab) ở phần giữa khung."""
+    cao, rong = anh_bgr.shape[:2]
+    m = np.zeros((cao, rong), np.uint8)
+    cv2.fillConvexPoly(m, np.round(q.mean(0) + (q - q.mean(0)) * 0.7).astype(np.int32), 255)
+    x, y, w, h = cv2.boundingRect(m)
+    if w == 0:
+        return np.zeros(2)
+    lab = cv2.cvtColor(anh_bgr[y:y + h, x:x + w], cv2.COLOR_BGR2LAB)
+    return np.median(lab[m[y:y + h, x:x + w] > 0][:, 1:], axis=0).astype(np.float64)
+
+
+def _thu_canh_khuat(q: np.ndarray, thay: np.ndarray, du: float) -> np.ndarray:
+    """Cạnh của tờ dưới nằm khuất hẳn thì không biết ở đâu: kéo về sát phần nhìn thấy, tránh khung phủ trùm tờ trên."""
+    bao, _ = cv2.findContours(thay, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not bao:
+        return q
+    p = max(bao, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
+    q = q.copy()
+    for i in range(4):
+        a, b, sau, truoc = i, (i + 1) % 4, (i + 2) % 4, (i + 3) % 4
+        n = np.array([-(q[b] - q[a])[1], (q[b] - q[a])[0]])
+        n /= max(1e-6, np.linalg.norm(n))
+        n = -n if n @ (q.mean(0) - q[a]) < 0 else n  # hướng vào trong
+        ho = float(((p - q[a]) @ n).min()) - du
+        if ho < 2 * du:
+            continue
+        for g, kia in ((a, truoc), (b, sau)):
+            v = q[kia] - q[g]
+            q[g] = q[g] + v * min(0.8, ho / max(1e-6, v @ n))
+    return q
+
+
+def _dai_mau_hai_ben(lab: np.ndarray, a: np.ndarray, b: np.ndarray, tam: np.ndarray):
+    """Màu giấy (phần sáng, bỏ qua nét chữ) ở dải trong và dải ngoài một cạnh, tại các điểm nằm trong ảnh."""
+    cao, rong = lab.shape[:2]
+    n = np.array([-(b - a)[1], (b - a)[0]]) / max(1e-6, np.linalg.norm(b - a))
+    n = -n if n @ (tam - a) < 0 else n
+    d = a + (b - a) * np.linspace(0.04, 0.96, 50)[:, None]
+    d = d[((d > 8) & (d < [rong - 9, cao - 9])).all(1)]
+    ra = []
+    for phia in (1, -1):
+        v = np.stack([lab[np.clip(p[:, 1], 0, cao - 1), np.clip(p[:, 0], 0, rong - 1)]
+                      for p in (np.round(d + n * phia * o).astype(int) for o in range(6, 31, 4))])
+        sang = np.argsort(v[..., 0], axis=0)[-2]
+        ra.append(np.take_along_axis(v, sang[None, :, None], axis=0)[0])
+    return ra
+
+
+def _la_khung_trong_trang(anh_bgr: np.ndarray, q: np.ndarray, cac_to: list) -> bool:
+    """Ô bảng, khung kẻ trong trang chụp sát: hai bên cạnh cùng một màu giấy và ngoài khung còn nhiều chữ
+    không thuộc tờ nào khác."""
+    cao, rong = anh_bgr.shape[:2]
+    if _dien_tich_trong_anh(q, rong, cao) > 0.35 * rong * cao:
+        return False
+    he = 900 / max(cao, rong)
+    lab, _ = _dac_trung_mep(cv2.resize(anh_bgr, None, fx=he, fy=he, interpolation=cv2.INTER_AREA if he < 1 else cv2.INTER_CUBIC))
+    giong = 0
+    for i in range(4):
+        trong, ngoai = _dai_mau_hai_ben(lab, q[i] * he, q[(i + 1) % 4] * he, q.mean(0) * he)
+        giong += len(trong) >= 10 and np.median(np.linalg.norm(trong - ngoai, axis=1)) < 2.5
+    if giong < 3:
+        return False
+    ca = [[0.0, 0.0], [rong - 1.0, 0.0], [rong - 1.0, cao - 1.0], [0.0, cao - 1.0]]
+    trong = sum(_dem_ky_tu_trong_khung(anh_bgr, c[0].tolist()) for c in cac_to)
+    return _dem_ky_tu_trong_khung(anh_bgr, ca) > 2 * trong + 40
+
+
+def _day_canh_ra_mep(anh_bgr: np.ndarray, r: list) -> list:
+    """Cạnh khung mà bên ngoài vẫn cùng màu giấy là cạnh nằm giữa trang (dòng chữ, đường kẻ, mép hình): mép thật hơi cong
+    nên thua điểm. Đẩy cạnh đó ra ngoài, cho xoay nhẹ, tới chỗ màu hai bên khác hẳn nhau."""
+    he = 900 / max(anh_bgr.shape[:2])
+    nho = cv2.resize(anh_bgr, None, fx=he, fy=he, interpolation=cv2.INTER_AREA if he < 1 else cv2.INTER_CUBIC)
+    cao, rong = nho.shape[:2]
+    lab, lech = _dac_trung_mep(nho)
+    k13 = np.ones((13, 13), np.uint8)
+
+    def mau_giay(d, n, phia):  # phần sáng nhất của dải cạnh đường, để nét chữ không tính vào màu giấy
+        p = np.round(d[None] + n * phia * np.arange(6, 27, 4)[:, None, None]).astype(int)
+        v = lab[np.clip(p[..., 1], 0, cao - 1), np.clip(p[..., 0], 0, rong - 1)]
+        return np.take_along_axis(v, np.argsort(v[..., 0], axis=0)[-2][None, :, None], axis=0)[0]
+
+    ra = []
+    for chi_so, (q0, diem, che) in enumerate(r):
+        q = np.asarray(q0, np.float64) * he
+        khac_to = np.zeros((cao, rong), np.uint8)
+        for j, c in enumerate(r):
+            if j != chi_so:  # chỗ giáp tờ khác thì hai bên đều là giấy, không kết luận được gì
+                cv2.fillConvexPoly(khac_to, np.round(np.asarray(c[0]) * he).astype(np.int32), 255)
+        khac_to = cv2.dilate(khac_to, k13)
+
+        def diem_thay(a, b):
+            d = a + (b - a) * np.linspace(0.03, 0.97, max(12, int(np.linalg.norm(b - a) / 6)))[:, None]
+            d = d[((d > 8) & (d < [rong - 9, cao - 9])).all(1)]
+            return d[khac_to[d[:, 1].astype(int), d[:, 0].astype(int)] == 0] if len(d) else d
+
+        doi = False
+        for i in range(4):
+            a, b = q[i], q[(i + 1) % 4]
+            truoc, sau = q[(i + 3) % 4], q[(i + 2) % 4]
+            u = (b - a) / max(1e-6, np.linalg.norm(b - a))
+            n = np.array([-u[1], u[0]])
+            n = -n if n @ (q.mean(0) - a) < 0 else n
+            d = diem_thay(a, b)
+            if len(d) < 10:
+                continue
+            trong = mau_giay(d, n, 1)
+            if np.median(np.linalg.norm(trong - mau_giay(d, n, -1), axis=1)) > 3.0:
+                continue
+            # khe giữa hai tờ trắng cũng cùng màu hai bên, nhưng vệt tối chạy liền suốt cạnh; dòng chữ thì đứt quãng
+            if not che and np.max([_bang_chung_mep(d + n * s, n, lab, lech, 1.8) for s in (-2, 0, 2)], axis=0).mean() > 0.68:
+                continue
+            giay = np.median(trong, axis=0)
+            tot = None
+            for o in range(6, int(0.45 * max(cao, rong)), 4):
+                giua = diem_thay(a - n * o, b - n * o)
+                if len(giua) < 8:
+                    break
+                # vừa đi qua mép rồi thì thôi: dải bên trong không còn là giấy
+                if np.median(np.linalg.norm(mau_giay(giua + n * 12, n, 1) - giay, axis=1)) > 14:
+                    break
+                for g in np.radians(np.arange(-5, 5.1, 1)):
+                    u2 = np.array([u[0] * np.cos(g) - u[1] * np.sin(g), u[0] * np.sin(g) + u[1] * np.cos(g)])
+                    n2 = np.array([n[0] * np.cos(g) - n[1] * np.sin(g), n[0] * np.sin(g) + n[1] * np.cos(g)])
+                    tam = (a + b) / 2 - n * o
+                    dau = []
+                    for goc, kia in ((a, truoc), (b, sau)):  # giao với hai cạnh kề kéo dài
+                        v = goc - kia
+                        mau_so = v @ n2
+                        dau.append(kia + v * (((tam - kia) @ n2) / mau_so) if abs(mau_so) > 1e-6 else goc)
+                    dd = diem_thay(dau[0], dau[1])
+                    if len(dd) < 10:
+                        continue
+                    bc = np.max([_bang_chung_mep(dd + n2 * s, n2, lab, lech, 5.0) for s in (-3, 0, 3)], axis=0).mean()
+                    if bc < 0.7 or (tot is not None and bc <= tot[0]):
+                        continue
+                    if np.median(np.linalg.norm(mau_giay(dd, n2, 1) - mau_giay(dd, n2, -1), axis=1)) > 8:
+                        tot = (bc, dau)
+            if tot is not None:
+                q[i], q[(i + 1) % 4] = tot[1]
+                doi = True
+        if doi:  # không được đẩy trùm sang tờ khác
+            def chong(z):
+                return sum(cv2.intersectConvexConvex(np.float32(z), np.float32(np.asarray(c[0]) * he))[0]
+                           for j, c in enumerate(r) if j != chi_so)
+            doi = cv2.isContourConvex(np.float32(q)) and \
+                chong(q) - chong(np.asarray(q0) * he) < 0.05 * cv2.contourArea(np.float32(np.asarray(q0) * he))
+        ra.append((q / he if doi else q0, diem, che))
+    return ra
+
+
+def _xep_tren_duoi(anh_bgr: np.ndarray, r: list) -> list:
+    """Hai khung chồng nhau: tờ nào còn thấy mép ngay trong vùng chồng là tờ nằm trên; tờ kia đánh dấu bị che."""
+    if len(r) < 2:
+        return r
+    he = 900 / max(anh_bgr.shape[:2])
+    lab, lech = _dac_trung_mep(cv2.resize(anh_bgr, None, fx=he, fy=he, interpolation=cv2.INTER_AREA if he < 1 else cv2.INTER_CUBIC))
+
+    def ro_trong(q, kia):
+        q, kia = q * he, np.float32(kia * he)
+        tong = []
+        for i in range(4):
+            a, b = q[i], q[(i + 1) % 4]
+            n = np.array([-(b - a)[1], (b - a)[0]]) / max(1e-6, np.linalg.norm(b - a))
+            n = -n if n @ (q.mean(0) - a) < 0 else n
+            d = a + (b - a) * np.linspace(0, 1, max(8, int(np.linalg.norm(b - a) / 4)))[:, None]
+            d = d[[cv2.pointPolygonTest(kia, (float(x), float(y)), True) > 8 for x, y in d]]
+            if len(d):
+                tong.append(_bang_chung_mep(d, n, lab, lech, 1.8))
+        tong = np.concatenate(tong) if tong else np.zeros(0)
+        return float(tong.mean()) if len(tong) >= 6 else None
+
+    ds = [list(c) for c in r]
+    for i in range(len(ds)):
+        for j in range(i + 1, len(ds)):
+            giao = cv2.intersectConvexConvex(np.float32(ds[i][0]), np.float32(ds[j][0]))[0]
+            if giao < 0.02 * min(cv2.contourArea(np.float32(c[0])) for c in (ds[i], ds[j])):
+                continue
+            a, b = ro_trong(ds[i][0], ds[j][0]), ro_trong(ds[j][0], ds[i][0])
+            if a is None or b is None:
+                continue
+            if b > a + 0.25:
+                ds[i], ds[j] = [*ds[j][:2], False], [*ds[i][:2], True]
+            elif a > b + 0.25:
+                ds[j][2] = True
+    return [tuple(c) for c in ds]
+
+
+def _to_theo_mep(anh_bgr: np.ndarray, diem_can: float = 0.88, da_tinh: dict | None = None, cong: bool = False) -> list:
+    """Bộ dò chính: các tờ có đủ bốn cạnh đều kiểm được là mép giấy. Trả [] khi không chắc (để bộ dò cũ làm).
+
+    Ảnh nhòe/lấy nét hụt thì mép rộng mấy điểm ảnh, nhìn ở cỡ nhỏ mới rõ, nên thử lại ở cỡ nhỏ khi cỡ lớn chưa chắc."""
+    cao, rong = anh_bgr.shape[:2]
+    da_tinh = {} if da_tinh is None else da_tinh  # kết quả từng cỡ ảnh, để lượt sau khỏi tính lại
+
+    def tim(c, nguong):
+        if (c, nguong) not in da_tinh:
+            da_tinh[c, nguong] = _tim_to_bang_mep(anh_bgr, c, nguong, cong=cong)
+        return da_tinh[c, nguong]
+
+    r, co = [], 900
+    for c, nguong in ((900, 5.0), (900, 1.8), (640, 5.0), (450, 5.0)):
+        thu = tim(c, nguong)
+        if thu and (not r or thu[0][1] > r[0][1] + 0.03):
+            r, co = thu, c
+        if r and r[0][1] >= 0.96:
+            break
+    if not r and not cong:  # mặt nạ giấy trắng loại hết (giấy màu đậm, giấy in kín hình): chỉ dựa vào mép
+        r = _tim_to_bang_mep(anh_bgr, 900, 5.0, can_giay=False)
+        da_tinh[900, 1.8] = []
+    if r and r[0][1] < diem_can:
+        return []
+    r = [x for x in r if x[1] >= min(diem_can, 0.85) or (x[1] >= 0.75 and _dem_ky_tu_trong_khung(anh_bgr, x[0].tolist()) >= 20)]
+    if not r:
+        return []
+
+    def trung(q, c):
+        q, c = np.float32(q), np.float32(c)
+        return cv2.intersectConvexConvex(q, c)[0] / max(1.0, min(cv2.contourArea(q), cv2.contourArea(c)))
+
+    # tờ thứ hai có thể tương phản kém hẳn tờ đầu: dò lại với ngưỡng thấp, nhưng phải có chữ mới nhận
+    for q, diem, _ in tim(co, 1.8):
+        if max(trung(q, c[0]) for c in r) < 0.5 and _dem_ky_tu_trong_khung(anh_bgr, q.tolist()) >= 20:
+            r.append((q, diem, False))
+    r = _day_canh_ra_mep(anh_bgr, r)
+    r = _xep_tren_duoi(anh_bgr, [c for c in r if c[1] >= 0.88 or not _la_khung_trong_trang(anh_bgr, c[0], r)])
+    if not r:
+        return []
+    if len(r) > 1:  # mảng màu, hộp, khăn hình chữ nhật cạnh tờ giấy: không có chữ thì không phải tài liệu
+        so_chu = [_dem_ky_tu_trong_khung(anh_bgr, c[0].tolist()) for c in r]
+        if max(so_chu) >= 20:
+            be_mat = [_be_mat_giay(anh_bgr, c[0]) for c in r]
+            sang = be_mat[int(np.argmax(so_chu))][0]
+
+            def _giong_giay(n, bm):  # vân vải, vân gỗ cũng bị đếm thành "chữ": xét thêm độ sáng và độ phẳng
+                toi = bm[0] < 0.75 * sang
+                return n >= 15 and not (toi and (bm[1] < 0.7 or n < 20)) and not (bm[1] < 0.65 and n < 20)
+
+            r = [c for c, n, bm in zip(r, so_chu, be_mat) if _giong_giay(n, bm)]
+        else:  # giấy trắng tinh cạnh vật có màu: giữ các tờ cùng màu với tờ lớn nhất
+            mau = [_mau_giua_khung(anh_bgr, c[0]) for c in r]
+            to = int(np.argmax([_dien_tich_trong_anh(c[0], rong, cao) for c in r]))
+            r = [c for c, m in zip(r, mau) if np.linalg.norm(m - mau[to]) < 14]
+    if len(r) == 1 and _dien_tich_trong_anh(r[0][0], rong, cao) < 0.12 * rong * cao and diem_can > 0.8 \
+            and _dem_ky_tu_trong_khung(anh_bgr, r[0][0].tolist()) < 8:
+        return []  # chỉ thấy một mảnh nhỏ không có chữ: chưa chắc là tài liệu, để bộ dò kia thử
+    ds, tren = [], np.zeros((cao, rong), np.uint8)
+    for q, diem, che in r:
+        q = np.asarray(sap_xep_4_goc(q), np.float64)
+        m = np.zeros((cao, rong), np.uint8)
+        cv2.fillConvexPoly(m, np.round(q).astype(np.int32), 255)
+        vung = None
+        if che:
+            thay = cv2.bitwise_and(m, cv2.bitwise_not(tren))
+            q = _thu_canh_khuat(q, thay, 0.02 * min(cao, rong))
+            m = np.zeros((cao, rong), np.uint8)
+            cv2.fillConvexPoly(m, np.round(q).astype(np.int32), 255)
+            thay = cv2.bitwise_and(m, thay)
+            bao, _ = cv2.findContours(thay, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if bao:
+                vung = cv2.approxPolyDP(max(bao, key=cv2.contourArea), 0.003 * max(cao, rong), True).reshape(-1, 2).astype(float).tolist()
+        tren = cv2.bitwise_or(tren, m)
+        ds.append(TaiLieuPhatHien(
+            bon_goc=[[round(float(x), 2), round(float(y), 2)] for x, y in q],
+            ti_le_dien_tich=round(_dien_tich_trong_anh(q, rong, cao) / (rong * cao), 4),
+            do_bam_canh=round(float(diem), 3), do_phu_giay=1.0, do_tin_cay=round(min(0.98, float(diem)), 3),
+            cham_vien_anh=bool(((q < 0) | (q > [rong - 1, cao - 1])).any()),
+            chong_tai_lieu_khac=False, bi_che=bool(che and vung), vung_thay=vung))
+    for i, a in enumerate(ds):
+        a.chong_tai_lieu_khac = any(j != i and trung(a.bon_goc, b.bon_goc) > 0.01 for j, b in enumerate(ds))
+    return sorted(ds, key=lambda t: (round(float(np.mean([p[1] for p in t.bon_goc])) / (0.25 * cao)),
+                                     float(np.mean([p[0] for p in t.bon_goc]))))
+
+
+def _khung_co_mep(anh_bgr: np.ndarray, bon_goc) -> bool:
+    """Khung của bộ dò cũ có nằm trên mép thật không (dung sai rộng vì giấy có thể cong): ít nhất 3 cạnh đạt một nửa."""
+    he = 900 / max(anh_bgr.shape[:2])
+    nho = cv2.resize(anh_bgr, None, fx=he, fy=he, interpolation=cv2.INTER_AREA if he < 1 else cv2.INTER_CUBIC)
+    cao, rong = nho.shape[:2]
+    lab, lech = _dac_trung_mep(nho)
+    q = np.asarray(bon_goc, np.float64) * he
+    dat = xet = 0
+    ro_nhat = 0.0
+    for i in range(4):
+        a, b = q[i], q[(i + 1) % 4]
+        dai = np.linalg.norm(b - a)
+        if dai < 10:
+            return False
+        n = np.array([-(b - a)[1], (b - a)[0]]) / dai
+        n = -n if n @ (q.mean(0) - a) < 0 else n
+        d = a + (b - a) * np.linspace(0.04, 0.96, max(12, int(dai / 5)))[:, None]
+        d = d[((d > 8) & (d < [rong - 9, cao - 9])).all(1)]
+        if len(d) < 10:
+            continue
+        xet += 1
+        bc = np.max([_bang_chung_mep(d + n * o, n, lab, lech, 2.5) for o in range(-9, 10, 3)], axis=0)
+        # quanh khối chữ trong trang thì hai bên đều là giấy: so màu giấy (phần sáng, bỏ qua nét chữ) hai phía
+        mau = []
+        for phia in (1, -1):
+            v = np.stack([lab[np.clip(p[:, 1], 0, cao - 1), np.clip(p[:, 0], 0, rong - 1)]
+                          for p in (np.round(d + n * phia * o).astype(int) for o in range(8, 33, 4))])
+            sang = np.argsort(v[..., 0], axis=0)[-2]
+            mau.append(np.take_along_axis(v, sang[None, :, None], axis=0)[0])
+        khac = np.linalg.norm(mau[0] - mau[1], axis=1)
+        if np.median(khac) > 2.0:
+            dat += bc.mean() >= 0.5
+            ro_nhat = max(ro_nhat, float(bc.mean()))
+    return bool(dat >= max(2, xet - 1) or (xet == 1 and ro_nhat >= 0.85))
+
+
+def giay_trang_con_sot(anh_bgr: np.ndarray, cac_khung: Sequence) -> list[np.ndarray]:
+    """Các mảng GIẤY TRẮNG CÓ CHỮ còn nằm ngoài mọi khung (đường bao theo tọa độ ảnh gốc): tờ bị sót hoặc khung cắt hụt.
+
+    Màu giấy lấy từ chính các khung đã tìm được, nên đèn vàng hay ảnh tối vẫn đúng. Mặt bàn sáng màu bị loại vì không có chữ.
+    """
+    anh = chuan_hoa_sang_mau(anh_bgr)
+    he = 900 / max(anh.shape[:2])
+    nho = cv2.resize(anh, None, fx=he, fy=he, interpolation=cv2.INTER_AREA if he < 1 else cv2.INTER_CUBIC)
+    cao, rong = nho.shape[:2]
+    dong = cv2.morphologyEx(nho, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))  # xóa chữ, còn lại nền giấy
+    lab = cv2.cvtColor(cv2.GaussianBlur(dong, (5, 5), 0).astype(np.float32) / 255, cv2.COLOR_BGR2LAB)
+    trong = np.zeros((cao, rong), np.uint8)
+    for q in cac_khung:
+        cv2.fillConvexPoly(trong, np.round(np.asarray(q, np.float64) * he).astype(np.int32), 255)
+    if not trong.any():
+        return []
+    giay = np.median(lab[trong > 0], axis=0)
+    x = cv2.cvtColor(dong, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    tb = cv2.blur(x, (7, 7))
+    phang = np.sqrt(np.maximum(cv2.blur(x * x, (7, 7)) - tb * tb, 0)) < 5
+    giong = (np.abs(lab[..., 0] - giay[0]) < 16) & (np.hypot(lab[..., 1] - giay[1], lab[..., 2] - giay[2]) < 9) & phang
+    m = giong.astype(np.uint8) * 255
+    m[cv2.dilate(trong, np.ones((11, 11), np.uint8)) > 0] = 0
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+    m[cv2.dilate(trong, np.ones((7, 7), np.uint8)) > 0] = 0
+    bao, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    giay_trang = _ban_do_giay_trang(nho)
+    xam = cv2.cvtColor(anh, cv2.COLOR_BGR2GRAY)
+    ra = []
+    for c in bao:
+        if cv2.contourArea(c) < 0.02 * cao * rong:
+            continue
+        to = (c / he).astype(np.float32)
+        mn = np.zeros((cao, rong), np.uint8)
+        cv2.drawContours(mn, [c], -1, 255, -1)
+        if giay_trang[mn > 0].mean() < 0.6:
+            continue
+        mn = np.zeros(xam.shape, np.uint8)
+        cv2.fillPoly(mn, [np.round(to).astype(np.int32)], 255)
+        if _dem_ky_tu_trong_mat_na(xam, mn) >= 20:
+            ra.append(to)
+    return ra
+
+
+def _them_to_sot(anh_bgr: np.ndarray, ds: list) -> list:
+    """Mảng giấy trắng có chữ còn sót mà có dạng một tờ (hoặc phần ló ra của một tờ): thêm thành tờ."""
+    if not ds:
+        return ds
+    cao, rong = anh_bgr.shape[:2]
+    tren = np.zeros((cao, rong), np.uint8)
+    for t in ds:
+        cv2.fillConvexPoly(tren, np.round(np.asarray(t.bon_goc)).astype(np.int32), 255)
+    them = []
+    for c in giay_trang_con_sot(anh_bgr, [t.bon_goc for t in ds]):
+        q = cv2.boxPoints(cv2.minAreaRect(c)).astype(np.float64)
+        xap = cv2.approxPolyDP(cv2.convexHull(c), 0.02 * cv2.arcLength(c, True), True).reshape(-1, 2)
+        if len(xap) == 4 and cv2.contourArea(xap) > 0.9 * cv2.contourArea(cv2.convexHull(c)) \
+                and all(68 <= g <= 112 for g in tinh_4_goc_noi(sap_xep_4_goc(xap))):  # góc nhọn: mép tờ trên cắt ngang
+            q = xap.astype(np.float64)
+        q = np.asarray(sap_xep_4_goc(q), np.float64)
+        m = np.zeros((cao, rong), np.uint8)
+        cv2.fillConvexPoly(m, np.round(q).astype(np.int32), 255)
+        thay = cv2.bitwise_and(m, cv2.bitwise_not(tren))
+        mc = np.zeros((cao, rong), np.uint8)
+        cv2.fillPoly(mc, [np.round(c).astype(np.int32)], 255)
+        if cv2.countNonZero(mc) < 0.8 * cv2.countNonZero(thay) or cv2.countNonZero(thay) < 0.35 * cv2.countNonZero(m):
+            continue
+        canh = [np.linalg.norm(q[(i + 1) % 4] - q[i]) for i in range(4)]
+        if min(canh) < 0.12 * min(cao, rong):
+            continue
+        cham = cv2.countNonZero(cv2.bitwise_and(cv2.dilate(mc, np.ones((31, 31), np.uint8)), tren)) > 0.02 * cv2.countNonZero(mc)
+        bao, _ = cv2.findContours(thay, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        vung = cv2.approxPolyDP(max(bao, key=cv2.contourArea), 0.003 * max(cao, rong), True).reshape(-1, 2).astype(float).tolist()
+        them.append(TaiLieuPhatHien(
+            bon_goc=[[round(float(x), 2), round(float(y), 2)] for x, y in q],
+            ti_le_dien_tich=round(_dien_tich_trong_anh(q, rong, cao) / (rong * cao), 4), do_bam_canh=0.8, do_phu_giay=1.0,
+            do_tin_cay=0.8, cham_vien_anh=bool(((q < 3) | (q > [rong - 4, cao - 4])).any()), chong_tai_lieu_khac=bool(cham),
+            bi_che=bool(cham), vung_thay=vung if cham else None))
+        cv2.fillConvexPoly(tren, np.round(q).astype(np.int32), 255)
+    if not them:
+        return ds
+    return sorted(ds + them, key=lambda t: (round(float(np.mean([p[1] for p in t.bon_goc])) / (0.25 * cao)),
+                                            float(np.mean([p[0] for p in t.bon_goc]))))
+
+
+def _bo_vat_in_mau(anh_bgr: np.ndarray, ds: list) -> list:
+    """Bìa vở, hộp in màu nằm cạnh tờ giấy trắng: phần giấy trắng trong khung ít hơn hẳn thì không phải tài liệu.
+    Mảnh chỉ ló ra rất ít bên cạnh tờ khác cũng bỏ."""
+    if len(ds) < 2:
+        return ds
+    he = 900 / max(anh_bgr.shape[:2])
+    nho = cv2.resize(anh_bgr, None, fx=he, fy=he, interpolation=cv2.INTER_AREA if he < 1 else cv2.INTER_CUBIC)
+    giay = _ban_do_giay_trang(nho, lap_hinh=False)
+    mat = [cv2.fillConvexPoly(np.zeros(giay.shape, np.uint8), np.round(np.asarray(t.bon_goc) * he).astype(np.int32), 1) for t in ds]
+    phan = []
+    for i, t in enumerate(ds):
+        m = mat[i].copy()
+        for j in range(len(ds)):
+            if j != i and t.bi_che and not ds[j].bi_che:
+                m[mat[j] > 0] = 0
+        phan.append((float(giay[m > 0].mean()) if m.any() else 0.0, float(m.mean())))
+    nhat = max(p for p, _ in phan)
+    return [t for t, (p, s) in zip(ds, phan) if not (nhat >= 0.85 and p < 0.72) and s > 0.012] or ds
+
+
 def phat_hien_nhieu_tai_lieu(anh_bgr: np.ndarray, *args, **kwargs) -> list[TaiLieuPhatHien]:
+    """Tìm mọi tờ tài liệu trong ảnh (xem _phat_hien_nhieu_da_chuan_hoa), trên ảnh đã chuẩn hóa sáng và màu."""
+    anh = chuan_hoa_sang_mau(anh_bgr)
+    thang = _phat_hien_nhieu_da_chuan_hoa(anh, *args, **kwargs)
+    diem = diem_khop_giay(anh, [t.bon_goc for t in thang])
+    if diem["tong"] >= 3.3:
+        return thang
+    # chưa thật khớp: thử lại, cho mép giấy được cong/quăn, rồi lấy kết quả khớp mảng giấy trắng hơn
+    cong = _phat_hien_nhieu_da_chuan_hoa(anh, *args, cong=True, **kwargs)
+    if cong and (not thang or diem_khop_giay(anh, [t.bon_goc for t in cong])["tong"] > diem["tong"] + 0.02):
+        return cong
+    return thang
+
+
+def diem_khop_giay(anh_da_chuan_hoa: np.ndarray, cac_khung: Sequence) -> dict[str, float]:
+    """Các khung khớp với giấy trắng trong ảnh tới đâu (mọi số 0..1, riêng tong = 2*trong + 0,5*phu + mep):
+
+    trong: phần diện tích trong khung là giấy trắng; phu: phần giấy trắng của ảnh được khung bao;
+    mep: phần cạnh khung (không bị tờ khác đè) nằm đúng trên mép giấy; mep_kem: cạnh kém nhất.
+    """
+    if not len(cac_khung):
+        return {"trong": 0.0, "phu": 0.0, "mep": 0.0, "mep_kem": 0.0, "tong": 0.0}
+    he = 900 / max(anh_da_chuan_hoa.shape[:2])
+    nho = cv2.resize(anh_da_chuan_hoa, None, fx=he, fy=he, interpolation=cv2.INTER_AREA if he < 1 else cv2.INTER_CUBIC)
+    cao, rong = nho.shape[:2]
+    giay = _ban_do_giay_trang(nho) > 0.55
+    lab, lech = _dac_trung_mep(nho)
+    khung = [np.asarray(q, np.float64) * he for q in cac_khung]
+    mat = [cv2.fillConvexPoly(np.zeros((cao, rong), np.uint8), np.round(q).astype(np.int32), 1) for q in khung]
+    dem = np.sum(mat, axis=0)
+    trong_khung = dem > 0
+    chung = float((giay & trong_khung).sum())
+    cac, kem = [], 1.0
+    for q, m in zip(khung, mat):
+        for i in range(4):
+            a, b = q[i], q[(i + 1) % 4]
+            n = np.array([-(b - a)[1], (b - a)[0]]) / max(1e-6, np.linalg.norm(b - a))
+            n = -n if n @ (q.mean(0) - a) < 0 else n
+            d = a + (b - a) * np.linspace(0.02, 0.98, max(12, int(np.linalg.norm(b - a) / 6)))[:, None]
+            d = d[((d > 7) & (d < [rong - 8, cao - 8])).all(1)]
+            if len(d):
+                p = d.astype(int)
+                d = d[(dem - m)[p[:, 1], p[:, 0]] == 0]
+            if not len(d):
+                continue
+            bc = np.maximum(_bang_chung_mep(d, n, lab, lech), 0.9 * np.maximum(
+                _bang_chung_mep(d - n * 3, n, lab, lech), _bang_chung_mep(d + n * 3, n, lab, lech)))
+            cac.append(bc)
+            if len(bc) >= 10:
+                kem = min(kem, float(bc.mean()))
+    ra = {"trong": chung / max(1.0, float(trong_khung.sum())), "phu": chung / max(1.0, float(giay.sum())),
+          "mep": float(np.concatenate(cac).mean()) if cac else 0.0, "mep_kem": kem}
+    ra["tong"] = 2 * ra["trong"] + 0.5 * ra["phu"] + ra["mep"]
+    return ra
+
+
+def _phat_hien_nhieu_da_chuan_hoa(anh_bgr: np.ndarray, *args, cong: bool = False, **kwargs) -> list[TaiLieuPhatHien]:
     """Tìm mọi tờ tài liệu trong ảnh (xem _phat_hien_nhieu_tai_lieu_co_ban); bỏ viền một màu của ảnh chụp màn hình."""
     khung = _khung_bo_vien_don_sac(anh_bgr)
+    x0, y0, x1, y1 = khung or (0, 0, anh_bgr.shape[1], anh_bgr.shape[0])
+    da_tinh: dict = {}
+    ds = _to_theo_mep(anh_bgr[y0:y1, x0:x1], da_tinh=da_tinh, cong=cong)
+    if ds:
+        ds = _sua_canh_khuat(anh_bgr[y0:y1, x0:x1], ds)
+        ds = _bo_vat_in_mau(anh_bgr[y0:y1, x0:x1], _them_to_sot(anh_bgr[y0:y1, x0:x1], ds))
+        for t in ds:
+            t.bon_goc = [[float(x) + x0, float(y) + y0] for x, y in t.bon_goc]
+            t.vung_thay = [[float(x) + x0, float(y) + y0] for x, y in t.vung_thay] if t.vung_thay else None
+        return ds
+    if cong:  # bộ dò dự phòng không phụ thuộc cách này, đã chạy ở lượt trước
+        return []
+    # không tờ nào đủ bốn cạnh kiểm được (giấy cong, nhàu, mép quá mờ): bộ dò theo mảng sáng, chỉ giữ khung có mép thật
+    ds = _phat_hien_nhieu_theo_mang(anh_bgr, khung, *args, **kwargs)
+    if ds and all(t.bi_che or _khung_co_mep(anh_bgr, t.bon_goc) for t in ds):
+        return ds
+    return _to_theo_mep(anh_bgr, 0.8, da_tinh) if khung is None else []
+
+
+def _phat_hien_nhieu_theo_mang(anh_bgr: np.ndarray, khung, *args, **kwargs) -> list[TaiLieuPhatHien]:
+    """Bộ dò dự phòng: tìm tờ từ mặt nạ vùng giấy sáng."""
     if khung is None:
         ds = _phat_hien_nhieu_tai_lieu_co_ban(anh_bgr, *args, **kwargs)
         # một khung duy nhất mà ngoài khung vẫn là giấy có chữ: khung lọt vào giữa trang (trang phủ kín ảnh).
         # Trả rỗng để app dùng bộ dò một tài liệu (bộ đó lấy cả khung ảnh trong trường hợp này).
         if len(ds) == 1 and _ngoai_khung_van_la_trang_giay(anh_bgr, ds[0].bon_goc):
             return []
-        return _bo_neu_toan_khung_trong(anh_bgr, ds)
+        ds = _ghep_manh_cua_mot_trang(anh_bgr, _bo_neu_toan_khung_trong(anh_bgr, ds))
+        if not ds and phat_hien_4_goc(anh_bgr).phuong_phap == "toan_bo_anh":
+            return _tach_hai_to_dinh_nhau(anh_bgr)  # cả hai bộ dò đều bó tay
+        return _sua_canh_khuat(anh_bgr, _cat_dai_vai_co_van(anh_bgr, ds))
     x0, y0, x1, y1 = khung
     ds = _bo_neu_toan_khung_trong(anh_bgr[y0:y1, x0:x1],
                                   _phat_hien_nhieu_tai_lieu_co_ban(anh_bgr[y0:y1, x0:x1], *args, **kwargs))
+    ds = _ghep_manh_cua_mot_trang(anh_bgr[y0:y1, x0:x1], ds)
     for t in ds:
         t.bon_goc = [[float(x) + x0, float(y) + y0] for x, y in t.bon_goc]
         if t.vung_thay:
@@ -2534,6 +4312,10 @@ def _phat_hien_nhieu_tai_lieu_co_ban(
 
     def _ti_le_loang_mau(mn: np.ndarray) -> float:
         trong = cv2.erode(mn, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)))
+        # chỉ xét vành ngoài của khung: trang có hình màu vẫn có lề trắng, còn bìa vở / bao bì thì màu ra tới mép
+        be = max(9, int(0.07 * np.sqrt(max(1, cv2.countNonZero(mn))))) | 1
+        loi = cv2.erode(trong, np.ones((be, be), np.uint8), iterations=2, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+        trong = cv2.subtract(trong, loi)
         n_giay = cv2.countNonZero(cv2.bitwise_and(khong_muc_u8, trong))
         return cv2.countNonZero(cv2.bitwise_and(loang_mau, trong)) / max(1, n_giay)
 
@@ -2721,4 +4503,4 @@ def _phat_hien_nhieu_tai_lieu_co_ban(
     chieu_cao_goc = anh_bgr.shape[0]
     ket_qua.sort(key=lambda t: (int(np.mean([p[1] for p in t.bon_goc]) // (chieu_cao_goc / 3)),
                                 np.mean([p[0] for p in t.bon_goc])))
-    return ket_qua
+    return ket_qua

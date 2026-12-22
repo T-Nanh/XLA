@@ -7,5 +7,4 @@ python-docx>=1.1
 openpyxl>=3.1
 jiwer>=3.0
 google-genai>=1.0
-# Tùy chọn: mở ảnh HEIC của iPhone
-# pillow-heif>=0.16
+pillow-heif>=0.16  # mở ảnh HEIC của iPhone

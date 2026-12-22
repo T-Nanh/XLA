@@ -17,6 +17,7 @@ CANH_DAI_TOI_THIEU_DE_MEDIAN = 1200  # px; ảnh nhỏ hơn thì bỏ qua median
 class CauHinhCaiThien:
     che_do: CheDoAnh = "xam"
     do_sang: float = 0.0          # Khoảng gợi ý: -100.0 đến +100.0
+    tuong_phan: float = 0.0       # Khoảng gợi ý: -100 đến +100 (0 = giữ nguyên; không tác dụng ở chế độ đen trắng)
     do_net: float = 1.0           # Khoảng gợi ý: 0.0 đến 3.0 (0 = tắt unsharp masking)
     muc_nguong: int = 10          # Dùng cho chế độ đen trắng (offset C hoặc điều chỉnh ngưỡng)
     phuong_phap_bin: PhuongPhapNhiPhan = "adaptive"
@@ -160,11 +161,72 @@ def nhi_phan_tai_lieu(anh_bgr: np.ndarray, cfg: "CauHinhCaiThien") -> np.ndarray
     return loai_thanh_phan_nho(nhi_phan, dien_tich_toi_thieu=toi_thieu)
 
 
+def _bo_mang_co_chu(mang: np.ndarray, ti_le: np.ndarray, k: int) -> np.ndarray:
+    """Bỏ khỏi mặt nạ "nền bàn" những mảng có nét chữ: đó là giấy nằm trong bóng đổ, xóa đi là mất nội dung.
+
+    ti_le = ảnh / nền (đã khử bóng), nên nét mực trong bóng vẫn thấp như ngoài sáng; vân gỗ, vân đá nhạt hơn nhiều.
+    Khi không chắc thì giữ: còn sót chút nền bàn đỡ hại hơn mất chữ.
+    """
+    so, nhan, tk, _ = cv2.connectedComponentsWithStats(mang, connectivity=8)
+    if so < 2:
+        return mang
+    # bỏ dải sát ranh giới mảng: chênh sáng giấy/bàn ở đó sinh vệt tối giả
+    trong = cv2.erode(mang, np.ones((int(1.5 * k) | 1,) * 2, np.uint8))
+    muc = ((ti_le < 0.62) & (trong > 0)).astype(np.uint8)
+    so_m, nhan_m, tk_m, _ = cv2.connectedComponentsWithStats(muc, connectivity=8)
+    so_net = np.zeros(so, int)
+    for i in range(1, so_m):
+        x, y, w, h, dt = tk_m[i]
+        co_chu_cai = max(5, 0.2 * k) <= h <= 1.6 * k and 2 <= w <= 4 * k and dt >= 8
+        net_lon = max(w, h) > 1.6 * k and min(w, h) > 0.5 * k and dt < 0.35 * w * h  # chữ ký, chữ viết tay to
+        if co_chu_cai or net_lon:
+            vung = nhan_m[y:y + h, x:x + w] == i
+            so_net[nhan[y:y + h, x:x + w][vung][0]] += 4 if net_lon else 1
+    giu_lai = so_net >= 4
+    giu_lai[0] = False
+    return np.where(giu_lai[nhan], 0, mang).astype(np.uint8)
+
+
+def _diem_trang_tu_dong(ti_le: np.ndarray) -> float:
+    """Mức coi là nền trắng. Giấy sạch thì đặt sát nền để giữ nét mờ (chữ nhỏ, chụp xa); giấy nhiễu thì hạ xuống 0.88."""
+    giay = ti_le[::3, ::3]
+    giay = giay[giay > 0.85]
+    if giay.size < 100:
+        return 0.88
+    giua = float(np.median(giay))
+    lech = 1.4826 * float(np.median(np.abs(giay - giua)))
+    return float(np.clip(giua - max(0.045, 4.0 * lech), 0.88, 0.93))
+
+
+def _muc_den_cuc_bo(ti_le: np.ndarray, k: int, diem_trang: float) -> np.ndarray:
+    """Mức "đen" của mực tại từng vùng (tỉ lệ so với nền giấy).
+
+    Một mức chung cho cả trang bị kéo theo thứ đậm nhất trong khung (tiêu đề in đậm, nền bàn, vải sọc lọt vào), làm
+    chữ nhỏ và nhạt chỉ ra màu xám, đứt nét. Lấy theo từng vùng thì chữ nào cũng được kéo về đen. Vùng không có mực
+    (chênh so với nền quá ít) thì dùng mức chung để không khuếch đại nhiễu giấy.
+    """
+    cao, rong = ti_le.shape
+    chung = min(float(np.percentile(ti_le, 0.5)), diem_trang - 0.2)
+    he = max(1, k // 6)  # tính trên ảnh thu nhỏ theo giá trị nhỏ nhất: nhanh mà không mất nét mảnh
+    lam_mo = cv2.GaussianBlur(ti_le, (3, 3), 0)  # điểm nhiễu lẻ không được tính là mực
+    nho = cv2.erode(lam_mo, np.ones((he, he), np.uint8))[he // 2::he, he // 2::he]
+    vung = max(3, int(round(2.5 * k / he))) | 1
+    muc = cv2.erode(nho, np.ones((vung, vung), np.uint8))
+    muc = cv2.GaussianBlur(muc, (0, 0), vung / 3.0)
+    muc = cv2.resize(muc, (rong, cao), interpolation=cv2.INTER_LINEAR)
+    # nét nhạt nhất còn coi là mực: 0.74 nền giấy; nhạt hơn nữa thì chuyển dần về mức chung
+    tin = np.clip((0.80 - muc) / 0.08, 0.0, 1.0)
+    # chừa một khoảng để thân nét đạt đen hẳn chứ không chỉ điểm tối nhất
+    den = np.clip(muc + 0.25 * (diem_trang - muc), chung, diem_trang - 0.12)
+    return (tin * den + (1.0 - tin) * chung).astype(np.float32)
+
+
 def anh_kieu_scan(anh_bgr: np.ndarray, do_net: float = 1.0, do_sang: float = 0.0, muc_dam: int = 10) -> np.ndarray:
     """Ảnh xám kiểu máy scan: nền trắng tinh, chữ đen rõ, không ám màu/bóng.
 
     1. Ước lượng nền giấy bằng phép đóng (xóa chữ tối) rồi làm mờ; chia ảnh cho nền -> nền ~1.0, bóng đổ bị khử.
-    2. Kéo mức: giá trị >= điểm trắng (0.88 nền, chỉnh bằng do_sang) thành trắng; điểm đen lấy theo nét chữ đậm nhất.
+    2. Kéo mức: giá trị >= điểm trắng (0.88..0.93 nền tùy độ nhiễu giấy, chỉnh bằng do_sang) thành trắng; điểm đen lấy theo nét chữ
+       đậm nhất Ở TỪNG VÙNG, nên chữ nhỏ, chữ nhạt vẫn thành đen (xem _muc_den_cuc_bo).
     3. Unsharp nhẹ cho nét chữ sắc.
     muc_dam (2..30, mặc định 10): càng cao chữ càng đậm.
     """
@@ -175,15 +237,14 @@ def anh_kieu_scan(anh_bgr: np.ndarray, do_net: float = 1.0, do_sang: float = 0.0
     nen = cv2.GaussianBlur(nen, (0, 0), sigmaX=k / 2.0).astype(np.float32)
     ti_le = xam.astype(np.float32) / np.maximum(nen, 1.0)
 
-    diem_trang = float(np.clip(0.88 + float(do_sang) / 500.0, 0.6, 0.99))
-    diem_den = float(np.percentile(ti_le, 0.5))
-    diem_den = min(diem_den, diem_trang - 0.2)
+    diem_trang = float(np.clip(_diem_trang_tu_dong(ti_le) - float(do_sang) / 500.0, 0.6, 0.97))
+    diem_den = _muc_den_cuc_bo(ti_le, k, diem_trang)
     keo = np.clip((ti_le - diem_den) / (diem_trang - diem_den), 0.0, 1.0)
     keo = keo ** (1.0 + (int(muc_dam) - 10) / 20.0)  # muc_dam > 10: chữ đậm hơn
     ket_qua = (keo * 255.0).astype(np.uint8)
 
     # nền bàn còn lọt vào khung (mép tờ bị cắt, tờ bị che): vùng có nền tối hẳn so với giấy VÀ dính ra mép ảnh
-    # thì làm trắng. Vùng tối nằm giữa trang (bóng đổ có chữ) không dính mép nên được giữ.
+    # thì làm trắng, trừ mảng có chữ (giấy nằm trong bóng đổ, xem _bo_mang_co_chu).
     muc_giay = float(np.percentile(nen, 90))
     toi = (nen < 0.68 * muc_giay).astype(np.uint8)
     if toi.any():
@@ -192,24 +253,42 @@ def anh_kieu_scan(anh_bgr: np.ndarray, do_net: float = 1.0, do_sang: float = 0.0
         so, nhan, _, _ = cv2.connectedComponentsWithStats(lien_mep, connectivity=8)
         cham_mep = np.unique(np.concatenate([nhan[0], nhan[-1], nhan[:, 0], nhan[:, -1]]))
         cham_mep = cham_mep[cham_mep > 0]
+        nen_ban = np.isin(nhan, cham_mep) & (toi > 0) if len(cham_mep) else np.zeros(toi.shape, bool)
+        # mảng nền RẤT tối (< 55% mức giấy) nằm lọt giữa vẫn là nền bàn (bóng đổ trên giấy hiếm khi tối đến vậy)
         if len(cham_mep):
-            nen_ban = (np.isin(nhan, cham_mep) & (toi > 0)).astype(np.uint8)
-            # mảng nền RẤT tối (< 55% mức giấy) nằm lọt giữa vẫn là nền bàn (bóng đổ trên giấy hiếm khi tối đến vậy)
-            nen_ban |= (nen < 0.55 * muc_giay).astype(np.uint8)
+            nen_ban |= nen < 0.55 * muc_giay
+        # bóng đổ chạm mép giấy cũng tối và dính mép: mảng nào có nét chữ thì là giấy, tuyệt đối không xóa
+        nen_ban = _bo_mang_co_chu(nen_ban.astype(np.uint8), ti_le, k)
+        if nen_ban.any():
+            giu = (toi > 0) & (nen_ban == 0)
             nen_ban = cv2.dilate(nen_ban, cv2.getStructuringElement(cv2.MORPH_RECT, (k // 2 | 1,) * 2))
-            ket_qua[nen_ban > 0] = 255
+            ket_qua[(nen_ban > 0) & ~giu] = 255
     if do_net > 0:
         mo = cv2.GaussianBlur(ket_qua, (0, 0), sigmaX=1.0)
         ket_qua = cv2.addWeighted(ket_qua, 1.0 + 0.5 * float(do_net), mo, -0.5 * float(do_net), 0.0)
     return ket_qua
 
 
+def chinh_tuong_phan(anh: np.ndarray, tuong_phan: float = 0.0) -> np.ndarray:
+    """Tăng/giảm tương phản quanh mức xám giữa: +100 = gấp đôi độ chênh sáng, -100 = còn một nửa."""
+    if abs(tuong_phan) < 1e-6:
+        return anh
+    he_so = 2.0 ** (float(np.clip(tuong_phan, -100, 100)) / 100.0)
+    bang = np.clip((np.arange(256, dtype=np.float32) - 128.0) * he_so + 128.0, 0, 255).round().astype(np.uint8)
+    return cv2.LUT(anh, bang)
+
+
 def cai_thien_chat_luong_tai_lieu(
     anh_bgr: np.ndarray,
     cau_hinh: CauHinhCaiThien | None = None,
 ) -> np.ndarray:
-    """Thực thi đầy đủ pipeline cải thiện chất lượng tài liệu (1 -> 4)."""
+    """Pipeline cải thiện chất lượng tài liệu, rồi chỉnh tương phản (ảnh đen trắng chỉ có 2 mức nên bỏ qua)."""
     cfg = cau_hinh or CauHinhCaiThien()
+    ket_qua = _cai_thien_theo_che_do(anh_bgr, cfg)
+    return ket_qua if cfg.che_do == "den_trang" else chinh_tuong_phan(ket_qua, cfg.tuong_phan)
+
+
+def _cai_thien_theo_che_do(anh_bgr: np.ndarray, cfg: CauHinhCaiThien) -> np.ndarray:
     if cfg.che_do == "scan":
         # có pipeline riêng: chuẩn hóa nền mạnh hơn và kéo nền về trắng tuyệt đối
         return anh_kieu_scan(anh_bgr, do_net=cfg.do_net, do_sang=cfg.do_sang, muc_dam=cfg.muc_nguong)
@@ -248,4 +327,4 @@ def cai_thien_chat_luong_tai_lieu(
     if che_do == "den_trang":
         return nhi_phan_tai_lieu(anh_bgr, cfg)
 
-    raise ValueError(f"Chế độ không hỗ trợ: {che_do}")
+    raise ValueError(f"Chế độ không hỗ trợ: {che_do}")

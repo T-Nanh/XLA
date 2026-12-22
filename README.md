@@ -19,13 +19,16 @@ tỉ lệ tách tờ đúng.
 | `dap_an_goc.json` | Đáp án 4 góc của 3 bộ ảnh mẫu (313 ảnh), dùng để chấm tỉ lệ đúng. Đặt cùng thư mục với `hang_loat.py`. |
 | `danh_gia_ocr.py` | Đánh giá chất lượng đọc chữ của cả thư mục (CER/WER), xuất Excel. |
 | `doi_chieu.py` | So từng dòng Gemini ↔ Tesseract để đánh dấu chỗ nghi ngờ (dùng trong app và `danh_gia_ocr.py`). |
+| `luu_tru.py` | Lưu kết quả vào thư mục cố định, tạo PDF có kiểm tra, ghi nhật ký lỗi. |
+| `kiem_thu_anh_sang.py` | Kiểm thử theo điều kiện ánh sáng (ảnh giả lập hoặc ảnh thật), xuất bảng kết quả. |
+| `kiem_thu_tong_hop.py` | Kiểm thử hàng trăm ảnh giả lập: trộn 8 nền, 8 cách đặt giấy, 6 nội dung, 6 kiểu ánh sáng và 12 tình huống khó (giấy cong, tay che, vở kẻ, hóa đơn...). |
+| `test_app.py` | Kiểm thử tự động (pytest) cho xử lý ảnh, lưu trữ, PDF và giao diện. |
 | `.streamlit/config.toml` | Màu giao diện (xanh), ẩn nút Deploy. Phải nằm cạnh `app.py` và chạy lệnh từ thư mục dự án. |
 
 ## Yêu cầu
 - Python 3.12 khuyến nghị.
 - Tesseract OCR 5 cài riêng, có dữ liệu ngôn ngữ `vie` và `eng` trong `tessdata`.
 - (Tùy chọn) Gemini API key để dùng VLM.
-- (Tùy chọn) `python -m pip install pillow-heif` để mở ảnh HEIC của iPhone.
 
 ## Cài đặt (Windows PowerShell)
 
@@ -80,6 +83,28 @@ Có ở cả chế độ "Toàn bộ ảnh" và "Khoanh một vùng".
 python -m streamlit run app.py
 ```
 
+Ảnh nhận được: JPG, PNG, WebP, HEIC (iPhone), BMP, TIFF; tối đa 20 MB mỗi ảnh.
+
+## Nơi lưu tài liệu đã quét
+
+App tự lưu kết quả vào thư mục `tai_lieu_da_quet` cạnh mã nguồn, không cần bấm gì:
+
+```
+tai_lieu_da_quet/
+  2026-12-22/
+    IMG_0123_a1b2c3d4/          mỗi ảnh gốc một thư mục
+      scan.jpg  scan.pdf        ảnh có nhiều tờ thì là to_1.jpg, to_1.pdf...
+      van_ban.txt               sau khi mở tab Quét văn bản
+  hang_loat_20261222_101500/    mỗi lần chạy hàng loạt một thư mục
+  nhat_ky_loi.log
+```
+
+- Chỉnh góc, xoay hay đổi thiết lập thì bản đã lưu của ảnh đó được ghi đè, nên thư mục luôn chứa bản mới nhất.
+- Ảnh có nhiều tờ: tờ nào được mở xem thì được lưu; "Tạo PDF nhiều trang" lưu thêm `tat_ca_tai_lieu.pdf`.
+- Đổi chỗ lưu (đặt trước khi chạy app): `$env:THU_MUC_LUU = "D:\TaiLieuQuet"`
+- Tắt tự lưu: ⚙️ Cài đặt nâng cao (hoặc ⚙️ Tùy chọn ở chế độ Hàng loạt) → "Tự lưu kết quả vào thư mục cố định".
+- App không tự xóa bản cũ. Tài liệu nhạy cảm thì tự xóa sau khi dùng hoặc tắt tự lưu.
+
 ## Ra ảnh giống bản scan
 
 Sau khi nắn 4 góc, app làm thêm hai bước (tab **Cải thiện ảnh**):
@@ -88,6 +113,8 @@ Sau khi nắn 4 góc, app làm thêm hai bước (tab **Cải thiện ảnh**):
   chữ hoặc khớp kém thì giữ nguyên. Dòng chú thích dưới ảnh kết quả cho biết đã xoay/nắn gì.
 - Chế độ **Scan (nền trắng, chữ đen)** (mặc định, `anh_kieu_scan` trong `cai_thien_anh.py`): chia ảnh cho nền giấy ước lượng để khử
   bóng và ám màu, kéo nền về trắng, chữ về đen, làm trắng nền bàn còn lọt vào khung ở mép. "Độ đậm chữ" chỉnh độ đậm.
+  Vùng tối ở mép mà có chữ được coi là giấy trong bóng đổ và luôn được giữ lại.
+- **Độ sáng, Tương phản, Độ nét**: thanh trượt trong cùng tab. Tương phản không dùng cho chế độ Đen trắng (ảnh chỉ có 2 mức).
 
 ## Ảnh có nhiều tài liệu
 
@@ -134,10 +161,14 @@ IoU thấp nhất, Số tờ (app / đáp án), Lý do và trang `TongKet`.
 - **Ảnh có trong đáp án** (`dap_an_goc.json`, nhận ra theo nội dung tệp nên đổi tên ảnh vẫn khớp) được chấm tự động:
   ĐÚNG khi mỗi tờ trong đáp án có khung app trùng với IoU ≥ 0,9 và app không tìm thừa tờ (tờ nằm dưới bị che
   không tính là thừa). Trên ảnh gốc, viền xanh lá mảnh là đáp án.
-- **Ảnh mới** (chưa có đáp án): bạn tự bấm ✅ Đúng / ❌ Sai ở từng ảnh (nhanh nhất: "Đánh dấu Đúng cho mọi ảnh
-  chưa duyệt" rồi chỉ sửa ảnh sai). Tỉ lệ đúng cập nhật ngay; nút lọc "Ảnh SAI / Ảnh ĐÚNG / Chưa duyệt".
-- **Tải tệp đáp án (JSON)** = đáp án đang dùng + các ảnh bạn duyệt ĐÚNG. Nạp lại trong ⚙️ Tùy chọn (hoặc chép đè
-  `dap_an_goc.json`) thì lần sau các ảnh đó được chấm tự động, tiện kiểm tra sau mỗi lần sửa code.
+- **Ảnh mới** (chưa có đáp án): app **tự chấm** ĐÚNG/SAI, không cần bấm duyệt. App chấm SAI khi trong khung
+  lẫn nhiều thứ không phải giấy trắng, cạnh khung lệch mép giấy, hoặc ngoài khung còn giấy trắng có chữ (sót tờ). Gặp ảnh chấm nhầm thì
+  gạt **Chấm nhầm** ở ảnh đó, tỉ lệ được tính lại ngay.
+- **Hai tỉ lệ để riêng**: "theo đáp án" là tỉ lệ đúng thật; "app tự chấm" chỉ là ước lượng, không nên dùng làm số liệu
+  chính thức. Trang chụp sát phủ kín cả ảnh thường bị tự chấm SAI vì không thấy mép giấy.
+- Dòng "khớp đáp án ở x/y ảnh" cho biết phần tự chấm đáng tin tới đâu, đo trên chính các ảnh có đáp án.
+- **Tải tệp đáp án (JSON)** = đáp án đang dùng + ảnh bạn gạt từ SAI thành ĐÚNG. Ảnh app tự chấm ĐÚNG không được ghi vào.
+  Muốn có đáp án cho ảnh mới thì đánh góc bằng `danh_dau_dap_an.html`.
 
 Từ dòng lệnh (không cần mở web):
 
@@ -198,4 +229,52 @@ Cách hiểu số liệu:
 - Thứ tự dòng giữ đúng thứ tự đọc Tesseract trả về (không sắp lại theo tọa độ) để không trộn các cột.
 - Ảnh có cạnh dài dưới 2000 px được phóng to tự động trước khi OCR; khung chữ vẫn trả về theo tọa độ ảnh đầu vào.
 - Chữ nhỏ (cao dưới khoảng 15 px) vẫn là giới hạn của ảnh đầu vào: chụp để tờ giấy chiếm đầy khung, đủ sáng, không zoom số.
-- Tesseract không đảm bảo đúng với công thức, bảng phức tạp, chữ viết tay hoặc trang nhiều cột.
+- Tesseract không đảm bảo đúng với công thức, bảng phức tạp, chữ viết tay hoặc trang nhiều cột.
+
+## Xử lý lỗi thường gặp
+
+Chi tiết mọi lỗi nằm ở mục **🧾 Nhật ký lỗi** cuối trang (tệp `tai_lieu_da_quet/nhat_ky_loi.log`).
+
+| Hiện tượng | Nguyên nhân | Cách xử lý |
+|---|---|---|
+| "Không đọc được ảnh ..." | Tệp hỏng, tải dở hoặc không phải ảnh | Mở bằng trình xem ảnh, lưu lại dạng JPG rồi tải lên. |
+| Ảnh HEIC không mở được | Chưa cài `pillow-heif` | `python -m pip install -r requirements.txt`, rồi mở lại app. |
+| "Không phát hiện được mép tài liệu" | Giấy trắng trên nền trắng, thiếu góc, quá mờ | Kéo 4 góc ở tab Chỉnh góc, hoặc chụp lại trên nền tối hơn giấy. |
+| Khung chỉ lấy một phần trang | Bóng đổ rất đậm, mép bóng bị nhầm là mép giấy | Kéo lại 4 góc, hoặc chụp lại tránh bóng tay/người. |
+| Còn vệt nền bàn ở mép ảnh scan | Khung rộng hơn tờ giấy, nền có vân đậm | Kéo góc sát mép giấy. |
+| Chế độ Đen trắng bị lấm tấm | Ảnh quá tối, nhiều nhiễu hạt | Dùng chế độ Scan, hoặc tăng Mức ngưỡng. |
+| "Không tạo được PDF" | Ảnh quá lớn, thiếu bộ nhớ | Tải JPG/PNG thay thế; thử lại với ảnh nhỏ hơn. |
+| "Không lưu được vào ..." | Ổ đĩa đầy hoặc không có quyền ghi | Giải phóng ổ đĩa, hoặc đặt `THU_MUC_LUU` sang thư mục khác. |
+| "Không tìm thấy Tesseract" | Chưa cài hoặc cài ở chỗ khác | Cài Tesseract 5, hoặc đặt `TESSERACT_CMD`. |
+| "Thiếu dữ liệu ngôn ngữ" | Thiếu `vie` hoặc `eng` | Chép `vie.traineddata`, `eng.traineddata` vào thư mục `tessdata`. |
+| "Chưa gọi được Gemini" | Sai hoặc thiếu khóa, hết lượt, mất mạng | Chạy `python kiem_tra_gemini.py`. Các phần khác vẫn dùng được. |
+
+## Kiểm thử
+
+```powershell
+python -m pip install pytest
+python -m pytest test_app.py -q                    # kiểm thử tự động
+python kiem_thu_anh_sang.py                        # bảng theo ánh sáng, ảnh giả lập
+python kiem_thu_tong_hop.py --so 128              # trộn ngẫu nhiên nền x cách đặt x nội dung x ánh sáng
+python kiem_thu_tong_hop.py --so 144 --kho        # tình huống khó; thêm --luu-sai thu_muc để xem ảnh sai
+python kiem_thu_anh_sang.py --anh-that anh_kiem_thu --dap-an dap_an_doc_lap.json   # ảnh chụp thật
+```
+
+Với ảnh thật, tạo trong `anh_kiem_thu` mỗi điều kiện một thư mục con ("Đủ sáng", "Thiếu sáng", "Bóng đổ"...). Góc được
+chấm theo tệp đáp án (tạo bằng `danh_dau_dap_an.html`), chữ được chấm nếu cạnh ảnh có tệp `.txt` cùng tên.
+
+Kết quả trên **ảnh giả lập** (một trang chữ in tiếng Việt, chế độ Scan, mỗi điều kiện 1 ảnh; không thay được ảnh thật):
+
+| Điều kiện | Số ảnh | Góc đúng (IoU ≥ 0,9) | IoU trung bình | CER trung bình | Giây/ảnh | Lỗi |
+|---|---|---|---|---|---|---|
+| Đủ sáng | 1 | 1/1 | 0,995 | 0,0% | 2,3 | 0 |
+| Thiếu sáng (còn 35%) | 1 | 1/1 | 0,993 | 0,0% | 1,7 | 0 |
+| Rất tối (còn 15%), nhiễu hạt | 1 | 1/1 | 0,992 | 0,5% | 2,0 | 0 |
+| Cháy sáng | 1 | 1/1 | 0,996 | 0,1% | 1,8 | 0 |
+| Đèn vàng | 1 | 1/1 | 0,991 | 0,0% | 1,8 | 0 |
+| Sáng lệch một bên | 1 | 1/1 | 0,995 | 0,0% | 1,9 | 0 |
+| Bóng đổ vừa (còn 65%) | 1 | 1/1 | 0,995 | 0,1% | 1,8 | 0 |
+| Bóng đổ đậm (còn 50%) | 1 | 1/1 | 0,995 | 0,0% | 1,8 | 0 |
+| Mờ nhòe | 1 | 1/1 | 0,995 | 11,2% | 2,3 | 0 |
+| Ảnh nhỏ (640 px) | 1 | 1/1 | 0,995 | 1,1% | 1,6 | 0 |
+| Giấy trắng trên nền trắng | 1 | 0/1 | 0,518 | 0,8% | 2,1 | 0 |

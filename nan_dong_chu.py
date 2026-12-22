@@ -208,7 +208,7 @@ def _diem_muc_tren_duoi(xam: np.ndarray, so_dai: int = 4) -> tuple[float, int]:
     return (tong / dem if dem else 0.0), dem
 
 
-def _xoay_dung_chieu(anh: np.ndarray) -> tuple[np.ndarray, int]:
+def _xoay_dung_chieu(anh: np.ndarray, cho_lat_180: bool = True) -> tuple[np.ndarray, int]:
     """Đưa trang về đúng chiều đọc (0/90/180/270 độ) theo chữ. Trả (ảnh, góc đã xoay theo chiều kim đồng hồ)."""
     xam = cv2.cvtColor(anh, cv2.COLOR_BGR2GRAY) if anh.ndim == 3 else anh
     he_so = min(1.0, RONG_PHAN_TICH / float(max(xam.shape)))
@@ -236,7 +236,7 @@ def _xoay_dung_chieu(anh: np.ndarray) -> tuple[np.ndarray, int]:
         diem_muc, so_dai = _diem_muc_tren_duoi(cham)
         if so_dai >= 50:
             tong_hop += diem_muc / 0.06
-        if tong_hop < -NGUONG_LAT_180:
+        if tong_hop < -NGUONG_LAT_180 and (cho_lat_180 or goc == 90):
             goc = (goc + 180) % 360
     ma = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
     return (cv2.rotate(anh, ma[goc]) if goc else anh), goc
@@ -267,18 +267,19 @@ def _khop_mat_cong(cac_dong: list[np.ndarray], tam_x: float, ti_le: float) -> tu
     return he_so, v, float(np.median(np.abs(du)) * ti_le)
 
 
-def nan_thang_dong_chu(anh: np.ndarray, tu_xoay_chieu: bool = True) -> KetQuaNanDong:
+def nan_thang_dong_chu(anh: np.ndarray, tu_xoay_chieu: bool = True, cho_lat_180: bool = True) -> KetQuaNanDong:
     """Nắn thẳng dòng chữ của một trang đã nắn 4 góc. Ảnh BGR hoặc xám.
 
     Bước 0 (tu_xoay_chieu): đưa trang về đúng chiều đọc 0/90/180/270 độ theo chữ. Cần vì thứ tự 4 góc chỉ đoán
         theo vị trí: tờ nằm chéo ~45 độ dễ bị coi góc dưới-trái là trên-trái, ra trang nằm ngang hay lộn ngược.
+        cho_lat_180=False khi ảnh chưa cắt được theo mép giấy: vân nền lẫn vào làm phép đoán xuôi/ngược không tin được.
     Bước 1: xoay theo độ nghiêng trung vị của các dòng (khung ảnh có thể rộng ra, phần thêm để trắng).
     Bước 2: khớp mặt cong cho phần cong/gợn còn lại.
     """
     xoay_chieu = 0
     anh_goc = anh
     if tu_xoay_chieu:
-        anh, xoay_chieu = _xoay_dung_chieu(anh)
+        anh, xoay_chieu = _xoay_dung_chieu(anh, cho_lat_180)
     xam0 = cv2.cvtColor(anh, cv2.COLOR_BGR2GRAY) if anh.ndim == 3 else anh
     he_so0 = min(1.0, RONG_PHAN_TICH / float(anh.shape[1]))
     xam0_nho = cv2.resize(xam0, None, fx=he_so0, fy=he_so0, interpolation=cv2.INTER_AREA) if he_so0 < 1 else xam0
@@ -341,4 +342,4 @@ def _nan_cong(anh: np.ndarray) -> KetQuaNanDong:
     map_y = map_y + keo_day_du
     gia_tri_vien = 255 if anh.ndim == 2 else (255, 255, 255)
     ket_qua = cv2.remap(anh, map_x, map_y, cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT, borderValue=gia_tri_vien)
-    return KetQuaNanDong(ket_qua, True, len(cac_dong), lech, sai_so)
+    return KetQuaNanDong(ket_qua, True, len(cac_dong), lech, sai_so)

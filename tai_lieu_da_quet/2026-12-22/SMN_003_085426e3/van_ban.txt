@@ -1,0 +1,20 @@
+﻿Giới Thiệu
+Hà Nội, 31/3/2026
+Xin chào, tôi tên là Nguyễn Trọng Thành. Nhóm của tôi
+bao gồm tôi, Dinh Bá Thi và Nguyễn Văn Thắng.
+4
+|
+|
+|
+Chúng tôi dang thực hiện đề tài thuộc lĩnh vực thị giác
+máy tính năm 2026.
+Dề tài của chúng tôi là xây dựng hệ thống quét và nhận
+dạng tài liéu.
+Các bước chính của hệ thống bao gồm:
+e Sử dụng YOLO để đề xuất các vùng quan tâm (Region
+of Interest - ROT)
+e Thực hiện các bước xử lý ảnh cơ bản
+e Áp dụng kỹ thuật lấy ngưỡng
+s Trích xuất nội dung tài liệu (nếu có the)
+Nhóm chúng tôi đề xuất là có thể làm được một ứng dung
+web hoàn chính, sử dụng GUI.

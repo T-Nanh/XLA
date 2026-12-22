@@ -26,6 +26,9 @@ from tim_goc_giay import (
     chuan_hoa_4_goc_thu_cong,
     nan_phoi_canh,
     nan_phoi_canh_to_trang_phan_bi_che,
+    chuan_hoa_sang_mau,
+    diem_khop_giay,
+    giay_trang_con_sot,
     phat_hien_4_goc,
     phat_hien_nhieu_tai_lieu,
 )
@@ -68,8 +71,17 @@ class KetQuaAnh:
     kich_thuoc: tuple[int, int] = (0, 0)            # (cao, rộng) của ảnh đã xử lý
     khung_bi_che: list = field(default_factory=list)  # từng khung: tờ nằm dưới, bị tờ khác che
     danh_gia: "DanhGia | None" = None               # so với đáp án (None = ảnh không có đáp án)
-    duyet: bool | None = None                       # người dùng tự duyệt (ảnh không có đáp án): Đúng/Sai
+    uoc_luong: bool | None = None                   # app tự chấm khi không có đáp án (ước lượng, xem tu_cham)
+    ly_do_uoc_luong: str = ""
+    duyet: bool | None = None                       # người dùng sửa kết quả app tự chấm (None = không sửa)
     md5: str = ""                                   # md5 nội dung tệp ảnh, để ghi vào tệp đáp án
+
+    @property
+    def ket_luan(self) -> bool | None:
+        """Đúng/Sai cuối cùng: đáp án, rồi tới người dùng sửa, rồi tới app tự chấm."""
+        if self.danh_gia is not None:
+            return self.danh_gia.dung
+        return self.uoc_luong if self.duyet is None else self.duyet
 
 
 @dataclass
@@ -108,6 +120,37 @@ def _lam_sach(anh: np.ndarray, che_do: str) -> np.ndarray:
     return cai_thien_chat_luong_tai_lieu(anh, CauHinhCaiThien(che_do=che_do))  # type: ignore[arg-type]
 
 
+
+
+def tu_cham(anh_bgr: np.ndarray, khung: list, mot_to=None) -> tuple[bool, str]:
+    """App tự ước lượng các khung tìm được là đúng hay sai khi ảnh KHÔNG có đáp án. Trả (đúng?, lý do).
+
+    Dựa vào giấy trắng (tim_goc_giay.diem_khop_giay), dấu hiệu nào xấu thì chấm SAI:
+    1. trong khung lẫn nhiều thứ không phải giấy trắng (khung trùm nền, gộp hai tờ, khoanh nhầm đồ vật);
+    2. cạnh khung không nằm trên mép giấy (cắt vào chữ, kéo quá ra ngoài);
+    3. ngoài khung còn mảng giấy trắng có chữ (sót tờ).
+    Ngưỡng căn theo 127 ảnh chụp thật đã xem bằng mắt: khớp 109 ảnh, chấm oan 14, bỏ lọt 4.
+
+    khung: [(bốn góc, TaiLieuPhatHien hoặc None)]; mot_to: giữ để tương thích, không dùng.
+    """
+    cao, rong = anh_bgr.shape[:2]
+    goc = [np.asarray(b, np.float64) for b, _ in khung]
+    d = diem_khop_giay(chuan_hoa_sang_mau(anh_bgr), goc)
+    ly_do = []
+    if d["trong"] < 0.88:
+        ly_do.append(f"trong khung chỉ có {100 * d['trong']:.0f}% là giấy trắng")
+    ca_anh = [[0, 0], [rong - 1, 0], [rong - 1, cao - 1], [0, cao - 1]]
+    if len(khung) == 1 and iou_tu_giac(goc[0], ca_anh, cao, rong) >= 0.97:
+        if ly_do:
+            ly_do.append("khung trùm cả ảnh, không thấy mép giấy")
+        return not ly_do, "; ".join(ly_do) or "trang giấy phủ kín ảnh"
+    if d["mep"] < 0.85 or d["mep_kem"] < 0.5:
+        ly_do.append("có cạnh khung không nằm đúng mép giấy")
+    if sum(cv2.contourArea(c) for c in giay_trang_con_sot(anh_bgr, goc)) > 0.05 * cao * rong:
+        ly_do.append("ngoài khung còn giấy trắng có chữ")
+    return not ly_do, "; ".join(ly_do) or "khung khớp mép giấy trắng, không sót tờ"
+
+
 def xu_ly_mot_anh(
     anh_bgr: np.ndarray,
     ten: str = "",
@@ -129,10 +172,13 @@ def xu_ly_mot_anh(
 
         ds = phat_hien_nhieu_tai_lieu(anh_bgr) if tim_nhieu_to else []
         kq.tu_dong_tim_thay = len(ds)
+        mot_to = None
         if ds:
             khung = [(t.bon_goc, t) for t in ds]
         else:
-            khung = [(phat_hien_4_goc(anh_bgr).bon_goc, None)]
+            mot_to = phat_hien_4_goc(anh_bgr)
+            khung = [(mot_to.bon_goc, None)]
+        kq.uoc_luong, kq.ly_do_uoc_luong = tu_cham(anh_bgr, khung, mot_to)
         kq.kich_thuoc = (cao, rong)
         kq.khung_goc = [np.asarray(b, dtype=np.float64).reshape(4, 2).tolist() for b, _ in khung]
         kq.khung_bi_che = [bool(t is not None and t.bi_che) for _, t in khung]
@@ -149,7 +195,8 @@ def xu_ly_mot_anh(
                 phang = nan_phoi_canh_to_trang_phan_bi_che(phang, goc, t.vung_thay, mau_nen=(255, 255, 255))
             ghi_chu = []
             if nan_dong:
-                nd = nan_thang_dong_chu(phang)
+                nd = nan_thang_dong_chu(phang, cho_lat_180=not (
+                    mot_to is not None and mot_to.phuong_phap == "toan_bo_anh" and mot_to.can_chinh_thu_cong))
                 if nd.da_nan:
                     phang = nd.anh
                     if nd.xoay_chieu:
@@ -172,6 +219,7 @@ def xu_ly_mot_anh(
         kq.anh_khung = cv2.resize(ve, None, fx=he_so_ve, fy=he_so_ve, interpolation=cv2.INTER_AREA)
     except Exception as loi:  # noqa: BLE001  # một ảnh lỗi không làm hỏng cả loạt
         kq.loi = f"{type(loi).__name__}: {loi}"
+        kq.uoc_luong, kq.ly_do_uoc_luong = False, "lỗi xử lý"
     return kq
 
 
@@ -278,16 +326,15 @@ def ve_dap_an(kq: KetQuaAnh, muc: dict) -> None:
         cv2.polylines(kq.anh_khung, [p], True, (60, 220, 60), day, cv2.LINE_AA)
 
 
-BO_TU_DUYET = "Ảnh bạn tự duyệt"
+BO_TU_DUYET = "Ảnh bạn xác nhận"
+BO_UOC_LUONG = "App tự chấm (ước lượng)"
 
 
 def tong_ket(ds: list[KetQuaAnh]) -> dict:
-    """Tổng hợp tỉ lệ đúng.
+    """Tổng hợp tỉ lệ đúng. Hai con số để RIÊNG, không cộng vào nhau:
 
-    - so_anh/so_dung/ti_le/iou_tb: ảnh chấm tự động theo đáp án;
-    - duyet: ảnh không có đáp án nhưng người dùng đã tự duyệt Đúng/Sai;
-    - gop: cả hai cộng lại (con số hiện to trên app);
-    - chua_cham: ảnh chưa có đáp án và chưa duyệt (không tính).
+    - so_anh/so_dung/ti_le/iou_tb: ảnh có đáp án, đây là tỉ lệ đúng thật;
+    - uoc: ảnh không có đáp án, app tự chấm (kèm phần người dùng sửa); chỉ là ước lượng.
     """
     co = [kq.danh_gia for kq in ds if kq.danh_gia is not None]
     theo_bo: dict[str, list[DanhGia]] = {}
@@ -305,22 +352,20 @@ def tong_ket(ds: list[KetQuaAnh]) -> dict:
     kq["tong_anh"] = len(ds)
     kq["khong_dap_an"] = len(ds) - len(co)
     kq["theo_bo"] = {b: gom(v) for b, v in sorted(theo_bo.items())}
-    tu = [k.duyet for k in ds if k.danh_gia is None and k.duyet is not None]
-    kq["duyet"] = {"so_anh": len(tu), "so_dung": sum(tu), "ti_le": 100.0 * sum(tu) / len(tu) if tu else 0.0}
-    if tu:
-        kq["theo_bo"][BO_TU_DUYET] = {**kq["duyet"], "iou_tb": None}
-    n = kq["so_anh"] + len(tu)
-    d = kq["so_dung"] + sum(tu)
-    kq["gop"] = {"so_anh": n, "so_dung": d, "ti_le": 100.0 * d / n if n else 0.0}
-    kq["chua_cham"] = len(ds) - n
+    uoc = [k for k in ds if k.danh_gia is None]
+    dung = sum(1 for k in uoc if k.ket_luan)
+    kq["uoc"] = {"so_anh": len(uoc), "so_dung": dung, "ti_le": 100.0 * dung / len(uoc) if uoc else 0.0,
+                 "da_sua": sum(1 for k in uoc if k.duyet is not None and k.duyet != k.uoc_luong)}
+    # app tự chấm có đáng tin không: so với đáp án trên chính các ảnh có đáp án
+    kq["tu_cham_khop"] = sum(1 for k in ds if k.danh_gia is not None and k.uoc_luong == k.danh_gia.dung)
     return kq
 
 
 def xuat_dap_an(ds: list[KetQuaAnh], dap_an: "DapAn | None" = None) -> bytes:
-    """Tệp đáp án mới = đáp án đang dùng + các ảnh bạn đã duyệt ĐÚNG (lấy khung app làm đáp án).
+    """Tệp đáp án mới = đáp án đang dùng + các ảnh NGƯỜI DÙNG xác nhận ĐÚNG (lấy khung app làm đáp án).
 
-    Nạp lại tệp này ở lần chạy sau thì các ảnh đó được chấm tự động (ví dụ để kiểm tra bản sửa code
-    có làm hỏng ảnh nào đang đúng không). Ảnh duyệt SAI không ghi vào vì chưa có khung đúng.
+    Ảnh app tự chấm ĐÚNG không được ghi vào: lấy khung của app làm đáp án cho chính app thì lần sau luôn 100%.
+    Muốn có đáp án cho ảnh mới thì đánh góc bằng danh_dau_dap_an.html.
     """
     anh = dict(dap_an.theo_md5) if dap_an is not None else {}
     for kq in ds:
@@ -377,27 +422,22 @@ def tao_excel(ds: list[KetQuaAnh], cao_anh_px: int = 260, cao_luu_px: int = 1400
     (càng lớn chữ càng nét khi phóng to, nhưng tệp càng nặng).
     """
     tk = tong_ket(ds)
-    co_dap_an = tk["gop"]["so_anh"] > 0
     wb = Workbook()
     ws = wb.active
     ws.title = "KetQua"
     vien = Side(style="thin", color="BBBBBB")
-    xanh, do, xam = "C6EFCE", "FFC7CE", "EDEDED"
+    xanh, do = "C6EFCE", "FFC7CE"
 
     # dòng 1: tổng kết ngay trên đầu bảng
-    if co_dap_an:
-        g = tk["gop"]
-        tom_tat = f"TỈ LỆ ĐÚNG: {g['so_dung']}/{g['so_anh']} ảnh = {g['ti_le']:.1f}%   ("
-        phan = []
-        if tk["so_anh"]:
-            phan.append(f"theo đáp án {tk['so_dung']}/{tk['so_anh']}, IoU tb {tk['iou_tb']:.3f}")
-        if tk["duyet"]["so_anh"]:
-            phan.append(f"bạn tự duyệt {tk['duyet']['so_dung']}/{tk['duyet']['so_anh']}")
-        tom_tat += "; ".join(phan) + ")"
-        if tk["chua_cham"]:
-            tom_tat += f"   · {tk['chua_cham']} ảnh chưa có đáp án/chưa duyệt, không tính"
-    else:
-        tom_tat = f"Không ảnh nào có đáp án nên không tính được tỉ lệ đúng ({tk['tong_anh']} ảnh)."
+    phan = []
+    if tk["so_anh"]:
+        phan.append(f"TỈ LỆ ĐÚNG THEO ĐÁP ÁN: {tk['so_dung']}/{tk['so_anh']} ảnh = {tk['ti_le']:.1f}% "
+                    f"(IoU tb {tk['iou_tb']:.3f})")
+    if tk["uoc"]["so_anh"]:
+        u = tk["uoc"]
+        phan.append(f"APP TỰ CHẤM (ước lượng): {u['so_dung']}/{u['so_anh']} ảnh = {u['ti_le']:.1f}%"
+                    + (f", bạn sửa {u['da_sua']} ảnh" if u["da_sua"] else ""))
+    tom_tat = "   ·   ".join(phan) or "Không có ảnh nào."
     ws.cell(1, 1, tom_tat)
     ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=9)
     ws.cell(1, 1).font = Font(bold=True, size=14, color="1F3864")
@@ -426,14 +466,12 @@ def tao_excel(ds: list[KetQuaAnh], cao_anh_px: int = 260, cao_luu_px: int = 1400
         dg = kq.danh_gia
         ws.cell(dong, 1, i)
         ws.cell(dong, 2, kq.ten)
-        if dg is None and kq.duyet is not None:
-            ws.cell(dong, 3, ("ĐÚNG" if kq.duyet else "SAI") + "\n(bạn duyệt)")
+        if dg is None:
+            da_sua = kq.duyet is not None and kq.duyet != kq.uoc_luong
+            ws.cell(dong, 3, ("ĐÚNG" if kq.ket_luan else "SAI") + ("\n(bạn sửa)" if da_sua else "\n(app tự chấm)"))
             ws.cell(dong, 5, f"{len(kq.cac_to)} / –")
-            mau = xanh if kq.duyet else do
-        elif dg is None:
-            ws.cell(dong, 3, "Chưa có đáp án")
-            ws.cell(dong, 5, f"{len(kq.cac_to)} / –")
-            mau = xam
+            ws.cell(dong, 8, "bạn sửa lại" if da_sua else kq.ly_do_uoc_luong)
+            mau = xanh if kq.ket_luan else do
         else:
             ws.cell(dong, 3, "ĐÚNG" if dg.dung else "SAI")
             ws.cell(dong, 4, round(dg.iou_thap_nhat, 3))
@@ -476,13 +514,18 @@ def tao_excel(ds: list[KetQuaAnh], cao_anh_px: int = 260, cao_luu_px: int = 1400
     for bo, v in tk["theo_bo"].items():
         w2.append([bo, v["so_anh"], v["so_dung"], round(v["ti_le"], 1),
                    round(v["iou_tb"], 3) if v["iou_tb"] is not None else "–"])
-    g = tk["gop"]
-    w2.append(["TỔNG", g["so_anh"], g["so_dung"], round(g["ti_le"], 1),
+    w2.append(["TỔNG (theo đáp án)", tk["so_anh"], tk["so_dung"], round(tk["ti_le"], 1) if tk["so_anh"] else "–",
                round(tk["iou_tb"], 3) if tk["so_anh"] else "–"])
     for o in w2[w2.max_row]:
         o.font = Font(bold=True)
     w2.append([])
-    w2.append(["Ảnh chưa có đáp án và chưa duyệt (không tính)", tk["chua_cham"]])
+    u = tk["uoc"]
+    w2.append([BO_UOC_LUONG, u["so_anh"], u["so_dung"], round(u["ti_le"], 1) if u["so_anh"] else "–", "–"])
+    w2.append(["Trong đó bạn sửa", u["da_sua"]])
+    if tk["so_anh"]:
+        w2.append(["Tự chấm khớp đáp án (trên ảnh có đáp án)", tk["so_anh"], tk["tu_cham_khop"],
+                   round(100.0 * tk["tu_cham_khop"] / tk["so_anh"], 1)])
+    w2.append(["App tự chấm chỉ là ước lượng (ảnh không có đáp án), không dùng làm tỉ lệ đúng chính thức."])
     w2.append([f"Quy tắc: ảnh ĐÚNG khi mỗi tờ trong đáp án có khung app trùng với IoU ≥ {NGUONG_IOU_DUNG:g} "
                "và app không tìm thừa tờ (tờ nằm dưới bị che không tính là thừa)."])
     for cot, rong in zip("ABCDE", [36, 18, 14, 16, 16]):
@@ -534,7 +577,7 @@ def main() -> None:
     for k, p in enumerate(cac_tep, start=1):
         raw = p.read_bytes()
         anh = doc_anh_tu_bytes(raw)
-        kq = xu_ly_mot_anh(anh, p.name, ts.che_do) if anh is not None else KetQuaAnh(p.name, loi="không đọc được ảnh")
+        kq = xu_ly_mot_anh(anh, p.name, ts.che_do) if anh is not None else KetQuaAnh(p.name, loi="không đọc được ảnh", uoc_luong=False)
         kq.md5 = hashlib.md5(raw).hexdigest()
         muc = dap_an.tim(raw, p.name) if dap_an is not None else None
         if muc is not None:
@@ -545,6 +588,10 @@ def main() -> None:
     tk = tong_ket(ds)
     if tk["so_anh"]:
         print(f"Tỉ lệ đúng: {tk['so_dung']}/{tk['so_anh']} = {tk['ti_le']:.1f}%  (IoU tb {tk['iou_tb']:.3f})")
+        print(f"Độ tin cậy của phần tự chấm: khớp đáp án ở {tk['tu_cham_khop']}/{tk['so_anh']} ảnh")
+    u = tk["uoc"]
+    if u["so_anh"]:
+        print(f"App tự chấm (ước lượng, ảnh không có đáp án): {u['so_dung']}/{u['so_anh']} = {u['ti_le']:.1f}%")
     excel = tao_excel(ds)
     Path(ts.excel).write_bytes(excel)
     if ts.tep_zip:
@@ -552,4 +599,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main()
